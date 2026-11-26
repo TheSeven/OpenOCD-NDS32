@@ -2720,22 +2720,62 @@ By default the driver matches 0x42bf/0xb210 (Bouffalo) and
 ARM CMSIS-DAP compliant based adapter v1 (USB HID based)
 or v2 (USB bulk or TCP/IP).
 
-@deffn {Config Command} {cmsis-dap backend} [@option{auto}|@option{usb_bulk}|@option{hid}|@option{tcp}]
+@deffn {Config Command} {cmsis-dap andes_sdp} [@option{enable}|@option{disable}]
+Select the Andes SDP vendor extension, presenting logical JTAG over the
+probe's two-wire interface. Disabled by default. Enable only for firmware
+implementing ASDP v1.0; these vendor command numbers may have unrelated
+meanings in other firmware. Use @command{transport select jtag} and
+@command{reset_config none}. SWD and separate TRST/SRST operations are
+not supported in this mode.
+@end deffn
+
+ASDP uses commands @code{0x90} (magic/version discovery), @code{0x91}
+(connect and released-data recovery), @code{0x92} (disconnect and release
+outputs), @code{0x93} (physical clock selection), @code{0x94} (logical
+JTAG sequences), and @code{0x95} (logical TMS sequences). Sequence records
+retain their TAP state across packets; no implicit idle clocks or target
+identification scans are inserted. The JTAG sequence payload and captured
+response layout match CMSIS-DAP @code{DAP_JTAG_Sequence}. The extension is
+independent of the selected USB or TCP backend.
+
+@command{adapter speed} requests the physical clock rate. The probe reports
+its achievable rate, rounded down within its advertised maximum; there is
+no target-specific clock cap in the protocol. A logical shift clock expands
+to three physical clocks. Board/target configuration supplies the JTAG
+chain and IDCODE, not the probe.
+
+@deffn {Config Command} {cmsis-dap backend} [@option{auto}|@option{usb_bulk}|@option{usb_control}|@option{hid}|@option{tcp}]
 Specifies how to communicate with the adapter:
 
 @itemize @minus
 @item @option{hid} Use USB HID generic reports - CMSIS-DAP v1
 @item @option{usb_bulk} Use USB bulk - CMSIS-DAP v2
+@item @option{usb_control} Use CMSIS-DAP v1 commands over USB control transfers
 @item @option{tcp} Use TCP/IP instead of USB
-@item @option{auto} First try USB bulk CMSIS-DAP v2, if not found try USB HID
-CMSIS-DAP v1, if not found try TCP (if @command{cmsis-dap tcp host} is
+@item @option{auto} First try USB bulk CMSIS-DAP v2, if not found try USB
+control, then USB HID CMSIS-DAP v1, then TCP (if @command{cmsis-dap tcp host} is
 configured). This is the default if @command{cmsis-dap backend} is not
 specified.
 @end itemize
 @end deffn
 
+The @option{usb_control} backend supports probes identifying their interface
+with class @code{0xff}, subclass @code{0x7c}, protocol @code{0xd0}, and an
+interface string containing @code{CMSIS-DAP}. It sends commands using
+@code{SET_REPORT} (request type @code{0x21}, request @code{0x09}, value
+@code{0x0200}) and explicitly fetches responses using @code{GET_REPORT}
+(request type @code{0xa1}, request @code{0x01}, value @code{0x0100}).
+Both requests address the selected interface. No report-ID byte is
+prepended to command data.
+
+This avoids interrupt endpoint polling latency on USB low-speed devices;
+no interrupt or bulk endpoints are required. It does not change ordinary
+HID devices to use control transfers. Like @option{usb_bulk}, this backend
+requires building with @option{--enable-cmsis-dap-v2} and libusb.
+
 @deffn {Config Command} {cmsis-dap usb interface} number
-Specifies the @var{number} of the USB interface to use in v2 mode (USB bulk).
+Specifies the @var{number} of the USB interface to use with the USB bulk
+or USB control backend.
 In most cases need not to be specified and interfaces are searched by
 interface string or for user class interface.
 @end deffn
@@ -10594,6 +10634,29 @@ Most CPUs have specialized JTAG operations to support debugging.
 OpenOCD packages most such operations in its standard command framework.
 Some of those operations don't fit well in that framework, so they are
 exposed here as architecture or implementation (core) specific commands.
+
+@section Andes NDS32 v3
+The @code{nds32_v3} target uses generic logical JTAG scans for EDM register,
+memory, run-control, breakpoint and watchpoint operations. It does not require
+an AICE USB adapter. Andes two-wire probes use the CMSIS-DAP
+@code{andes_sdp} option; ordinary JTAG adapters use the same target backend.
+
+The target command group is @code{nds}. For example, @code{nds mem_access cpu}
+selects debug-instruction memory access, @code{nds mem_access bus} selects
+direct bus access, and @code{nds cache invalidate} writes back and invalidates
+caches. Explicitly synchronize caches when changing between these memory
+paths or replacing executable SRAM code. @code{nds virtual_hosting off}
+disables the donor target's virtual-hosting breakpoint handling.
+
+@deffn {Command} {nds cache_sync} address length
+Write back and invalidate the data-cache lines and invalidate the
+instruction-cache lines covering the supplied byte range. The target must
+be halted. This avoids walking every cache set for small code uploads.
+@end deffn
+
+This port does not implement hardware reset, probe-side AICE batch execution,
+profiling, or @code{run_algorithm}. Board-specific flash helpers can instead
+use memory operations and explicit resume/wait-halt commands.
 
 @anchor{armhardwaretracing}
 @section ARM Hardware Tracing

@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef OPENOCD_TARGET_NDS32_JTAG_H
+#define OPENOCD_TARGET_NDS32_JTAG_H
+
+#include "nds32_aice.h"
+
+int nds32_jtag_attach(struct target *target);
+void nds32_jtag_detach(struct target *target);
+int nds32_jtag_identify(uint32_t coreid);
+int nds32_jtag_edm_init(uint32_t coreid);
+int nds32_jtag_edm_quit(uint32_t coreid);
+extern const struct aice_port nds32_jtag_port;
+int aice_read_misc(uint32_t coreid, uint32_t address, uint32_t *value);
+int aice_write_misc(uint32_t coreid, uint32_t address, uint32_t value);
+int aice_read_edmsr(uint32_t coreid, uint32_t address, uint32_t *value);
+int aice_write_edmsr(uint32_t coreid, uint32_t address, uint32_t value);
+int aice_read_dtr(uint32_t coreid, uint32_t *value);
+int aice_write_dtr(uint32_t coreid, uint32_t value);
+int aice_write_dim(uint32_t coreid, uint32_t *words, uint8_t count);
+int aice_do_execute(uint32_t coreid);
+int aice_read_mem_b(uint32_t coreid, uint32_t address, uint32_t *value);
+int aice_read_mem_h(uint32_t coreid, uint32_t address, uint32_t *value);
+int aice_read_mem(uint32_t coreid, uint32_t address, uint32_t *value);
+int aice_write_mem_b(uint32_t coreid, uint32_t address, uint32_t value);
+int aice_write_mem_h(uint32_t coreid, uint32_t address, uint32_t value);
+int aice_write_mem(uint32_t coreid, uint32_t address, uint32_t value);
+#endif

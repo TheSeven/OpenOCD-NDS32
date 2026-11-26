@@ -52,6 +52,7 @@ struct cmsis_dap_backend_data {
 	unsigned int ep_out;
 	unsigned int ep_in;
 	int interface;
+	bool control;
 
 	struct cmsis_dap_bulk_transfer command_transfers[MAX_PENDING_REQUESTS];
 	struct cmsis_dap_bulk_transfer response_transfers[MAX_PENDING_REQUESTS];
@@ -63,7 +64,8 @@ static void cmsis_dap_usb_close(struct cmsis_dap *dap);
 static int cmsis_dap_usb_alloc(struct cmsis_dap *dap, unsigned int pkt_sz);
 static void cmsis_dap_usb_free(struct cmsis_dap *dap);
 
-static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], const uint16_t pids[], const char *serial)
+static int cmsis_dap_usb_open_common(struct cmsis_dap *dap, const uint16_t vids[],
+		const uint16_t pids[], const char *serial, bool control)
 {
 	int err;
 	struct libusb_context *ctx;
@@ -238,6 +240,19 @@ static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], cons
 					}
 				}
 
+				bool control_interface = intf_desc->bInterfaceClass == LIBUSB_CLASS_VENDOR_SPEC &&
+					intf_desc->bInterfaceSubClass == 0x7c &&
+					intf_desc->bInterfaceProtocol == 0xd0;
+				if (control) {
+					if (control_interface && cmsis_dap_in_interface_str) {
+						intf_desc_found = intf_desc;
+						break;
+					}
+					continue;
+				}
+				if (control_interface)
+					continue;
+
 				/* Bypass the following check if this interface was explicitly requested. */
 				if (cmsis_dap_usb_interface == -1) {
 					if (!cmsis_dap_in_product_str && !cmsis_dap_in_interface_str)
@@ -329,14 +344,15 @@ static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], cons
 
 			/* We've chosen an interface, connect to it */
 			int interface_num = intf_desc_found->bInterfaceNumber;
-			int packet_size = intf_desc_found->endpoint[0].wMaxPacketSize;
-			int ep_out = intf_desc_found->endpoint[0].bEndpointAddress;
-			int ep_in = intf_desc_found->endpoint[1].bEndpointAddress;
+			int packet_size = control ? 64 : intf_desc_found->endpoint[0].wMaxPacketSize;
+			int ep_out = control ? 0 : intf_desc_found->endpoint[0].bEndpointAddress;
+			int ep_in = control ? 0 : intf_desc_found->endpoint[1].bEndpointAddress;
 
 			libusb_free_config_descriptor(config_desc);
 			libusb_free_device_list(device_list, true);
 
-			LOG_INFO("Using CMSIS-DAPv2 interface with VID:PID=0x%04x:0x%04x, serial=%s",
+			LOG_INFO("Using CMSIS-DAP %s interface with VID:PID=0x%04x:0x%04x, serial=%s",
+					control ? "USB control" : "v2 bulk",
 					dev_desc.idVendor, dev_desc.idProduct, dev_serial);
 
 			int current_config;
@@ -359,8 +375,15 @@ static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], cons
 			}
 
 			err = libusb_claim_interface(dev_handle, interface_num);
-			if (err)
+			if (err) {
+				if (control) {
+					LOG_ERROR("could not claim interface: %s", libusb_strerror(err));
+					libusb_close(dev_handle);
+					libusb_exit(ctx);
+					return ERROR_FAIL;
+				}
 				LOG_WARNING("could not claim interface: %s", libusb_strerror(err));
+			}
 
 			dap->bdata = calloc(1, sizeof(struct cmsis_dap_backend_data));
 			if (!dap->bdata) {
@@ -376,6 +399,7 @@ static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], cons
 			dap->bdata->ep_out = ep_out;
 			dap->bdata->ep_in = ep_in;
 			dap->bdata->interface = interface_num;
+			dap->bdata->control = control;
 
 			for (unsigned int idx = 0; idx < MAX_PENDING_REQUESTS; idx++) {
 				dap->bdata->command_transfers[idx].status = CMSIS_DAP_TRANSFER_IDLE;
@@ -411,6 +435,18 @@ static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[], cons
 	return ERROR_FAIL;
 }
 
+static int cmsis_dap_usb_open(struct cmsis_dap *dap, const uint16_t vids[],
+		const uint16_t pids[], const char *serial)
+{
+	return cmsis_dap_usb_open_common(dap, vids, pids, serial, false);
+}
+
+static int cmsis_dap_usb_control_open(struct cmsis_dap *dap, const uint16_t vids[],
+		const uint16_t pids[], const char *serial)
+{
+	return cmsis_dap_usb_open_common(dap, vids, pids, serial, true);
+}
+
 static void cmsis_dap_usb_close(struct cmsis_dap *dap)
 {
 	for (unsigned int i = 0; i < MAX_PENDING_REQUESTS; i++) {
@@ -443,8 +479,15 @@ static void LIBUSB_CALL cmsis_dap_usb_callback(struct libusb_transfer *transfer)
 
 	tr = (struct cmsis_dap_bulk_transfer *)transfer->user_data;
 	if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
-		tr->status = CMSIS_DAP_TRANSFER_COMPLETED;
-		tr->transferred = transfer->actual_length;
+		if (transfer->type == LIBUSB_TRANSFER_TYPE_CONTROL &&
+				!(transfer->buffer[0] & LIBUSB_ENDPOINT_IN) &&
+				transfer->actual_length != transfer->length - (int)LIBUSB_CONTROL_SETUP_SIZE) {
+			LOG_ERROR("short USB control command write");
+			tr->status = ERROR_JTAG_DEVICE_ERROR;
+		} else {
+			tr->status = CMSIS_DAP_TRANSFER_COMPLETED;
+			tr->transferred = transfer->actual_length;
+		}
 	} else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT) {
 		tr->status = ERROR_TIMEOUT_REACHED;
 	} else {
@@ -461,11 +504,18 @@ static int cmsis_dap_usb_read(struct cmsis_dap *dap, int transfer_timeout_ms,
 	tr = &dap->bdata->response_transfers[dap->pending_fifo_get_idx];
 
 	if (tr->status == CMSIS_DAP_TRANSFER_IDLE) {
-		libusb_fill_bulk_transfer(tr->transfer,
+		if (dap->bdata->control) {
+			libusb_fill_control_setup(tr->buffer, 0xa1, 0x01, 0x0100,
+					dap->bdata->interface, dap->packet_size);
+			libusb_fill_control_transfer(tr->transfer, dap->bdata->dev_handle,
+					tr->buffer, &cmsis_dap_usb_callback, tr, transfer_timeout_ms);
+		} else {
+			libusb_fill_bulk_transfer(tr->transfer,
 								  dap->bdata->dev_handle, dap->bdata->ep_in,
 								  tr->buffer, dap->packet_size,
 								  &cmsis_dap_usb_callback, tr,
 								  transfer_timeout_ms);
+		}
 		LOG_DEBUG_IO("submit read @ %u", dap->pending_fifo_get_idx);
 		tr->status = CMSIS_DAP_TRANSFER_PENDING;
 		err = libusb_submit_transfer(tr->transfer);
@@ -529,7 +579,8 @@ static int cmsis_dap_usb_read(struct cmsis_dap *dap, int transfer_timeout_ms,
 		transferred = tr->transferred;
 		LOG_DEBUG_IO("completed read @ %u, transferred %i",
 					 dap->pending_fifo_get_idx, transferred);
-		memcpy(dap->packet_buffer, tr->buffer, transferred);
+		unsigned int offset = dap->bdata->control ? LIBUSB_CONTROL_SETUP_SIZE : 0;
+		memcpy(dap->packet_buffer, tr->buffer + offset, transferred);
 		memset(&dap->packet_buffer[transferred], 0, dap->packet_buffer_size - transferred);
 		tr->status = CMSIS_DAP_TRANSFER_IDLE;
 	}
@@ -568,13 +619,20 @@ static int cmsis_dap_usb_write(struct cmsis_dap *dap, int txlen, int timeout_ms)
 		return ERROR_JTAG_DEVICE_ERROR;
 	}
 
-	memcpy(tr->buffer, dap->packet_buffer, txlen);
-
-	libusb_fill_bulk_transfer(tr->transfer,
+	if (dap->bdata->control) {
+		libusb_fill_control_setup(tr->buffer, 0x21, 0x09, 0x0200,
+				dap->bdata->interface, txlen);
+		memcpy(tr->buffer + LIBUSB_CONTROL_SETUP_SIZE, dap->command, txlen);
+		libusb_fill_control_transfer(tr->transfer, dap->bdata->dev_handle,
+				tr->buffer, &cmsis_dap_usb_callback, tr, timeout_ms);
+	} else {
+		memcpy(tr->buffer, dap->packet_buffer, txlen);
+		libusb_fill_bulk_transfer(tr->transfer,
 							  dap->bdata->dev_handle, dap->bdata->ep_out,
 							  tr->buffer, txlen,
 							  &cmsis_dap_usb_callback, tr,
 							  timeout_ms);
+	}
 
 	LOG_DEBUG_IO("submit write @ %u", dap->pending_fifo_put_idx);
 	tr->status = CMSIS_DAP_TRANSFER_PENDING;
@@ -602,19 +660,20 @@ static int cmsis_dap_usb_alloc(struct cmsis_dap *dap, unsigned int pkt_sz)
 
 	dap->packet_size = pkt_sz;
 	dap->packet_buffer_size = pkt_sz;
-	/* Prevent sending zero size USB packets */
-	dap->packet_usable_size = pkt_sz - 1;
+	/* Only bulk transfers need to avoid a terminating zero-length packet. */
+	dap->packet_usable_size = dap->bdata->control ? pkt_sz : pkt_sz - 1;
 
 	dap->command = dap->packet_buffer;
 	dap->response = dap->packet_buffer;
 
 	struct cmsis_dap_backend_data *bdata = dap->bdata;
+	unsigned int transfer_size = pkt_sz + (bdata->control ? LIBUSB_CONTROL_SETUP_SIZE : 0);
 	for (unsigned int i = 0; i < MAX_PENDING_REQUESTS; i++) {
 		bdata->command_transfers[i].buffer =
-			oocd_libusb_dev_mem_alloc(bdata->dev_handle, pkt_sz);
+			oocd_libusb_dev_mem_alloc(bdata->dev_handle, transfer_size);
 
 		bdata->response_transfers[i].buffer =
-			oocd_libusb_dev_mem_alloc(bdata->dev_handle, pkt_sz);
+			oocd_libusb_dev_mem_alloc(bdata->dev_handle, transfer_size);
 
 		if (!bdata->command_transfers[i].buffer
 			|| !bdata->response_transfers[i].buffer) {
@@ -628,12 +687,14 @@ static int cmsis_dap_usb_alloc(struct cmsis_dap *dap, unsigned int pkt_sz)
 static void cmsis_dap_usb_free(struct cmsis_dap *dap)
 {
 	struct cmsis_dap_backend_data *bdata = dap->bdata;
+	unsigned int transfer_size = dap->packet_size +
+		(bdata->control ? LIBUSB_CONTROL_SETUP_SIZE : 0);
 
 	for (unsigned int i = 0; i < MAX_PENDING_REQUESTS; i++) {
 		oocd_libusb_dev_mem_free(bdata->dev_handle,
-			bdata->command_transfers[i].buffer, dap->packet_size);
+			bdata->command_transfers[i].buffer, transfer_size);
 		oocd_libusb_dev_mem_free(bdata->dev_handle,
-			bdata->response_transfers[i].buffer, dap->packet_size);
+			bdata->response_transfers[i].buffer, transfer_size);
 		bdata->command_transfers[i].buffer = NULL;
 		bdata->response_transfers[i].buffer = NULL;
 	}
@@ -672,7 +733,7 @@ const struct command_registration cmsis_dap_usb_subcommand_handlers[] = {
 		.name = "interface",
 		.handler = &cmsis_dap_handle_usb_interface_command,
 		.mode = COMMAND_CONFIG,
-		.help = "set the USB interface number to use (for USB bulk backend only)",
+		.help = "set the USB interface number to use (for USB bulk or control backend)",
 		.usage = "<number>",
 	},
 	COMMAND_REGISTRATION_DONE
@@ -681,6 +742,17 @@ const struct command_registration cmsis_dap_usb_subcommand_handlers[] = {
 const struct cmsis_dap_backend cmsis_dap_usb_backend = {
 	.name = "usb_bulk",
 	.open = cmsis_dap_usb_open,
+	.close = cmsis_dap_usb_close,
+	.read = cmsis_dap_usb_read,
+	.write = cmsis_dap_usb_write,
+	.packet_buffer_alloc = cmsis_dap_usb_alloc,
+	.packet_buffer_free = cmsis_dap_usb_free,
+	.cancel_all = cmsis_dap_usb_cancel_all,
+};
+
+const struct cmsis_dap_backend cmsis_dap_usb_control_backend = {
+	.name = "usb_control",
+	.open = cmsis_dap_usb_control_open,
 	.close = cmsis_dap_usb_close,
 	.read = cmsis_dap_usb_read,
 	.write = cmsis_dap_usb_write,

@@ -20,6 +20,7 @@ noinst_LTLIBRARIES += %D%/libtarget.la
 	$(AVR32_SRC) \
 	$(MIPS32_SRC) \
 	$(STM8_SRC) \
+	$(NDS32_SRC) \
 	$(INTEL_IA32_SRC) \
 	$(ESIRISC_SRC) \
         $(ARC_SRC) \
@@ -48,6 +49,32 @@ TARGET_CORE_SRC = \
 	%D%/semihosting_common.c \
 	%D%/smp.c \
 	%D%/rtt.c
+
+NDS32_SRC = \
+	%D%/nds32.c \
+	%D%/nds32_aice.c \
+	%D%/nds32_cmd.c \
+	%D%/nds32_disassembler.c \
+	%D%/nds32_edm.c \
+	%D%/nds32_jtag.c \
+	%D%/nds32_reg.c \
+	%D%/nds32_tlb.c \
+	%D%/nds32_v3.c \
+	%D%/nds32_v3_common.c
+
+NDS32_SRC += \
+	%D%/nds32.h \
+	%D%/nds32_aice.h \
+	%D%/nds32_cmd.h \
+	%D%/nds32_disassembler.h \
+	%D%/nds32_edm.h \
+	%D%/nds32_insn.h \
+	%D%/nds32_jtag.h \
+	%D%/nds32_port.h \
+	%D%/nds32_reg.h \
+	%D%/nds32_tlb.h \
+	%D%/nds32_v3.h \
+	%D%/nds32_v3_common.h
 
 ARMV4_5_SRC = \
 	%D%/armv4_5.c \
