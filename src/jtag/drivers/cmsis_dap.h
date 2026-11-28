@@ -22,7 +22,7 @@ struct pending_transfer_result {
 
 /* Up to MIN(packet_count, MAX_PENDING_REQUESTS) requests may be issued
  * until the first response arrives */
-#define MAX_PENDING_REQUESTS 4
+#define MAX_PENDING_REQUESTS 16
 
 struct pending_request_block {
 	struct pending_transfer_result *transfers;

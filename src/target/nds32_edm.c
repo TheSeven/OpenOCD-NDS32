@@ -1398,6 +1398,13 @@ static int nds32_edm_read_bulk(uint32_t coreid, uint32_t address,
 		LOG_ERROR("NDS32 bulk memory transfers require a multiple of four bytes");
 		return ERROR_COMMAND_ARGUMENT_INVALID;
 	}
+	CHECK_RETVAL(validate_memory_access(address, 4, length / 4));
+	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
+		int retval = nds32_jtag_read_memory(coreid, address, length / 4,
+			buffer, core_info[coreid].data_endian);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
+	}
 	return nds32_edm_read_memory_unit(coreid, address, 4, length / 4, buffer);
 }
 
@@ -1407,6 +1414,13 @@ static int nds32_edm_write_bulk(uint32_t coreid, uint32_t address,
 	if (length & 3) {
 		LOG_ERROR("NDS32 bulk memory transfers require a multiple of four bytes");
 		return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+	CHECK_RETVAL(validate_memory_access(address, 4, length / 4));
+	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
+		int retval = nds32_jtag_write_memory(coreid, address, length / 4,
+			buffer, core_info[coreid].data_endian);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
 	}
 	return nds32_edm_write_memory_unit(coreid, address, 4, length / 4, buffer);
 }

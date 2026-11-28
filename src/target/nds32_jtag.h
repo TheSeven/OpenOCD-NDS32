@@ -4,6 +4,10 @@
 
 #include "nds32_aice.h"
 
+int nds32_jtag_read_memory(uint32_t coreid, uint32_t address,
+		uint32_t count, uint8_t *buffer, enum aice_target_endian endian);
+int nds32_jtag_write_memory(uint32_t coreid, uint32_t address,
+		uint32_t count, const uint8_t *buffer, enum aice_target_endian endian);
 int nds32_jtag_attach(struct target *target);
 void nds32_jtag_detach(struct target *target);
 int nds32_jtag_identify(uint32_t coreid);

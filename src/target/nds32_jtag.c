@@ -5,12 +5,71 @@
 #endif
 #include <helper/time_support.h>
 #include <transport/transport.h>
+#include <jtag/adapter.h>
+#include <jtag/interface.h>
 #include "nds32.h"
 #include "nds32_jtag.h"
 
 static struct target *cores[AICE_MAX_NUM_CORE];
 static struct aice_port_s ports[AICE_MAX_NUM_CORE];
 static unsigned int core_count;
+
+static int nds32_jtag_transfer_memory(uint32_t coreid, uint32_t address,
+		uint32_t count, uint8_t *read_buffer, const uint8_t *write_buffer,
+		enum aice_target_endian endian)
+{
+	bool write = write_buffer != NULL;
+	struct jtag_interface *jtag = adapter_driver ? adapter_driver->jtag_ops : NULL;
+	if (!jtag || (write ? !jtag->nds32_write_memory : !jtag->nds32_read_memory))
+		return ERROR_NOT_IMPLEMENTED;
+	if (coreid >= core_count || !cores[coreid]) {
+		LOG_ERROR("Invalid NDS32 core index %u", coreid);
+		return ERROR_FAIL;
+	}
+	uint32_t *words = calloc(count, sizeof(*words));
+	if (!words) {
+		LOG_ERROR("Unable to allocate NDS32 bulk transfer buffer");
+		return ERROR_FAIL;
+	}
+	if (write) {
+		for (uint32_t i = 0; i < count; i++) {
+			words[i] = endian == AICE_BIG_ENDIAN ?
+				be_to_h_u32(write_buffer + 4 * i) : le_to_h_u32(write_buffer + 4 * i);
+		}
+	}
+	uint32_t completed = 0;
+	int retval = write ?
+		jtag->nds32_write_memory(cores[coreid]->tap, address, count, words, &completed) :
+		jtag->nds32_read_memory(cores[coreid]->tap, address, count, words, &completed);
+	if (completed > count || (retval == ERROR_OK && completed != count) ||
+			(retval == ERROR_NOT_IMPLEMENTED && completed)) {
+		LOG_ERROR("Invalid completed count from NDS32 adapter memory transfer");
+		free(words);
+		return ERROR_FAIL;
+	}
+	if (!write) {
+		for (uint32_t i = 0; i < completed; i++) {
+			if (endian == AICE_BIG_ENDIAN)
+				h_u32_to_be(read_buffer + 4 * i, words[i]);
+			else
+				h_u32_to_le(read_buffer + 4 * i, words[i]);
+		}
+	}
+	free(words);
+	return retval;
+}
+
+int nds32_jtag_read_memory(uint32_t coreid, uint32_t address,
+		uint32_t count, uint8_t *buffer, enum aice_target_endian endian)
+{
+	return nds32_jtag_transfer_memory(coreid, address, count, buffer, NULL, endian);
+}
+
+int nds32_jtag_write_memory(uint32_t coreid, uint32_t address,
+		uint32_t count, const uint8_t *buffer, enum aice_target_endian endian)
+{
+	return nds32_jtag_transfer_memory(coreid, address, count, NULL, buffer, endian);
+}
 
 enum nds32_jtag_instruction {
 	NDS_JTAG_DIM = 1,

@@ -90,13 +90,19 @@ static bool asdp_identified;
 static bool asdp_connected;
 static uint32_t asdp_max_hz;
 static uint32_t asdp_actual_hz;
+static uint8_t asdp_clock_id;
+static uint8_t asdp_jtag_id;
+static uint8_t asdp_tms_id;
+static uint8_t asdp_memory_id;
+static uint16_t asdp_max_read_words;
+static uint16_t asdp_max_write_words;
+static uint16_t asdp_memory_timeout_ms;
+static uint16_t asdp_next_tag;
+static bool asdp_transport_error;
 
-#define CMD_ASDP_INFO           0x90
-#define CMD_ASDP_CONNECT        0x91
-#define CMD_ASDP_DISCONNECT     0x92
-#define CMD_ASDP_CLOCK          0x93
-#define CMD_ASDP_JTAG_SEQUENCE  0x94
-#define CMD_ASDP_TMS_SEQUENCE   0x95
+#define CMD_ASDP_INFO           0x9f
+#define ASDP_TYPE_BASE          0x50445341
+#define ASDP_TYPE_MEMORY        0x4d4d4445
 
 /* CMSIS-DAP General Commands */
 #define CMD_DAP_INFO              0x00
@@ -431,7 +437,8 @@ static int cmsis_dap_asdp_xfer(int txlen, unsigned int response_size,
 {
 	struct cmsis_dap *dap = cmsis_dap_handle;
 	unsigned int timeout_ms = TIMEOUT_MS;
-	if (dap->command[0] == CMD_ASDP_CONNECT)
+	if (dap->command[0] == asdp_clock_id && !asdp_connected &&
+			le_to_h_u32(dap->command + 1))
 		timeout_ms += 16001; /* Recovery may take 16 cycles at only 1 Hz. */
 	else if (clocks && asdp_actual_hz)
 		timeout_ms += DIV_ROUND_UP((uint64_t)3000 * clocks, asdp_actual_hz);
@@ -454,61 +461,284 @@ static int cmsis_dap_asdp_xfer(int txlen, unsigned int response_size,
 	return retval;
 }
 
-static int cmsis_dap_asdp_rate(uint8_t command_id, int khz)
+static int cmsis_dap_asdp_rate(int khz)
 {
-	if (khz <= 0 || (uint64_t)khz * 1000 > UINT32_MAX) {
-		LOG_ERROR("ASDP requires a positive clock representable in 32-bit Hz");
+	if (asdp_transport_error) {
+		LOG_ERROR("ASDP transport is unusable; reopen the adapter before reconnecting");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+	if (khz < 0 || (uint64_t)khz * 1000 > UINT32_MAX) {
+		LOG_ERROR("ASDP requires a clock representable in 32-bit Hz");
 		return ERROR_COMMAND_ARGUMENT_INVALID;
 	}
 	uint32_t requested = (uint32_t)khz * 1000;
 	uint8_t *command = cmsis_dap_handle->command;
-	command[0] = command_id;
-	unsigned int offset = 1;
-	if (command_id == CMD_ASDP_CONNECT) {
-		command[offset++] = 1;
-		command[offset++] = 0;
-	}
-	h_u32_to_le(command + offset, requested);
-	int retval = cmsis_dap_asdp_xfer(offset + 4, 6, 0);
+	command[0] = asdp_clock_id;
+	h_u32_to_le(command + 1, requested);
+	bool recovery = !asdp_connected && requested;
+	int retval = cmsis_dap_asdp_xfer(5, 6, 0);
 	if (retval != ERROR_OK)
 		return retval;
 
 	uint32_t actual = le_to_h_u32(cmsis_dap_handle->response + 2);
-	if (!actual || actual > MIN(requested, asdp_max_hz)) {
+	if ((requested && !actual) || actual > MIN(requested, asdp_max_hz)) {
 		LOG_ERROR("ASDP returned invalid clock %" PRIu32 " Hz (requested %" PRIu32
 			", maximum %" PRIu32 ")", actual, requested, asdp_max_hz);
 		asdp_connected = false;
 		return ERROR_JTAG_DEVICE_ERROR;
 	}
 	asdp_actual_hz = actual;
+	asdp_connected = requested != 0;
+	if (recovery) {
+		tap_set_state(TAP_RESET);
+		tap_set_end_state(TAP_RESET);
+	}
 	LOG_INFO("ASDP physical clock: %" PRIu32 " Hz (requested %" PRIu32 " Hz)",
 		actual, requested);
 	return ERROR_OK;
 }
 
+static int cmsis_dap_asdp_discover(void)
+{
+	struct cmsis_dap *dap = cmsis_dap_handle;
+	bool ids[32] = {0};
+	ids[CMD_ASDP_INFO - 0x80] = true;
+	bool memory_seen = false;
+	asdp_max_read_words = 0;
+	asdp_max_write_words = 0;
+	asdp_memory_id = 0;
+	for (unsigned int index = 0; index <= UINT8_MAX; index++) {
+		memcpy(dap->command, "\x9f" "ASDP", 5);
+		dap->command[5] = index;
+		dap->command[6] = 0;
+		int retval = cmsis_dap_xfer(dap, 7, 2);
+		if (retval != ERROR_OK)
+			return retval;
+		uint8_t *response = dap->response;
+		if (response[1] == 6 && index)
+			break;
+		if (response[1] || dap->response_size < 12 || response[2] != index ||
+				response[3] || response[11]) {
+			LOG_ERROR("Invalid ASDP extension descriptor at index %u", index);
+			return ERROR_JTAG_DEVICE_ERROR;
+		}
+		uint32_t type = le_to_h_u32(response + 4);
+		if (!index && (type != ASDP_TYPE_BASE || response[8] != 1 || response[9])) {
+			LOG_ERROR("Incompatible ASDP base descriptor");
+			return ERROR_JTAG_DEVICE_ERROR;
+		}
+		if (index && type == ASDP_TYPE_BASE) {
+			LOG_ERROR("Duplicate ASDP base descriptor");
+			return ERROR_JTAG_DEVICE_ERROR;
+		}
+		if ((type != ASDP_TYPE_BASE && type != ASDP_TYPE_MEMORY) ||
+				response[8] != 1 || response[9])
+			continue;
+		if (dap->response_size < 20 || response[10]) {
+			LOG_ERROR("Invalid ASDP descriptor layout at index %u", index);
+			return ERROR_JTAG_DEVICE_ERROR;
+		}
+		unsigned int first = type == ASDP_TYPE_BASE ? 16 : 12;
+		unsigned int count = type == ASDP_TYPE_BASE ? 3 : 1;
+		for (unsigned int i = first; i < first + count; i++) {
+			uint8_t id = response[i];
+			if (id < 0x80 || id >= CMD_ASDP_INFO || ids[id - 0x80]) {
+				LOG_ERROR("Invalid or duplicate ASDP operation ID 0x%02x", id);
+				return ERROR_JTAG_DEVICE_ERROR;
+			}
+			ids[id - 0x80] = true;
+		}
+		if (type == ASDP_TYPE_BASE) {
+			asdp_max_hz = le_to_h_u32(response + 12);
+			if (!asdp_max_hz || response[19]) {
+				LOG_ERROR("Invalid ASDP base clock or reserved field");
+				return ERROR_JTAG_DEVICE_ERROR;
+			}
+			asdp_clock_id = response[16];
+			asdp_jtag_id = response[17];
+			asdp_tms_id = response[18];
+			asdp_identified = true;
+		} else {
+			uint16_t reads = le_to_h_u16(response + 14);
+			uint16_t writes = le_to_h_u16(response + 16);
+			uint16_t timeout = le_to_h_u16(response + 18);
+			if (memory_seen || response[13] || (!reads && !writes) ||
+					reads > (dap->packet_usable_size - 8) / 4 ||
+					writes > (dap->packet_usable_size - 14) / 4 ||
+					!timeout || timeout > 5000) {
+				LOG_ERROR("Invalid ASDP memory descriptor");
+				return ERROR_JTAG_DEVICE_ERROR;
+			}
+			memory_seen = true;
+			asdp_memory_id = response[12];
+			asdp_max_read_words = reads;
+			asdp_max_write_words = writes;
+			asdp_memory_timeout_ms = timeout;
+		}
+	}
+	return ERROR_OK;
+}
+
 static int cmsis_dap_asdp_connect(void)
 {
-	uint8_t *command = cmsis_dap_handle->command;
-	memcpy(command, "\x90" "ASDP\x01\x00", 7);
-	int retval = cmsis_dap_asdp_xfer(7, 14, 0);
+	int retval = cmsis_dap_asdp_discover();
 	if (retval != ERROR_OK)
 		return retval;
-	uint8_t *response = cmsis_dap_handle->response;
-	if (memcmp(response + 2, "ASDP\x01\x00", 6) ||
-			le_to_h_u16(response + 8) || !le_to_h_u32(response + 10)) {
-		LOG_ERROR("ASDP discovery returned incompatible magic/version, reserved flags, or clock");
+	retval = cmsis_dap_asdp_rate(adapter_get_speed_khz());
+	if (retval != ERROR_OK)
+		return retval;
+	if (!asdp_connected) {
+		LOG_ERROR("ASDP initialization requires a nonzero debug clock");
 		return ERROR_JTAG_DEVICE_ERROR;
 	}
-	asdp_identified = true;
-	asdp_max_hz = le_to_h_u32(response + 10);
-	retval = cmsis_dap_asdp_rate(CMD_ASDP_CONNECT, adapter_get_speed_khz());
-	if (retval != ERROR_OK)
-		return retval;
-	asdp_connected = true;
 	tap_set_state(TAP_RESET);
 	tap_set_end_state(TAP_RESET);
 	LOG_INFO("CMSIS-DAP: Interface Initialised (Andes SDP, ASDP v1.0)");
 	return ERROR_OK;
+}
+
+static int cmsis_dap_asdp_transfer_memory(struct jtag_tap *tap, uint32_t address,
+		uint32_t count, uint32_t *read_words, const uint32_t *write_words, uint32_t *completed)
+{
+	struct cmsis_dap *dap = cmsis_dap_handle;
+	bool write = write_words != NULL;
+	uint16_t max_words = write ? asdp_max_write_words : asdp_max_read_words;
+	*completed = 0;
+	if (!andes_sdp || !max_words || !tap->enabled ||
+			tap->ir_length < 4 || tap->ir_length > 32 ||
+			jtag_tap_count_enabled() != 1)
+		return ERROR_NOT_IMPLEMENTED;
+	if (!asdp_connected || asdp_transport_error) {
+		LOG_ERROR("ASDP connection is unusable; reinitialize before transferring memory");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+	if (!count || (address & 3) || (uint64_t)address + (uint64_t)count * 4 > UINT64_C(0x100000000)) {
+		LOG_ERROR("Invalid ASDP memory transfer range");
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+	int retval = jtag_execute_queue();
+	if (retval != ERROR_OK)
+		return retval;
+	if (tap_get_state() != TAP_IDLE) {
+		LOG_ERROR("ASDP memory transfers require TAP_IDLE");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+	unsigned int window = cmsis_dap_quirk_mode ? 1 : dap->packet_count;
+	struct {
+		uint16_t tag;
+		uint16_t count;
+	} requests[MAX_PENDING_REQUESTS];
+	uint32_t issued = 0;
+	retval = ERROR_OK;
+	while (issued < count && retval == ERROR_OK) {
+		unsigned int n = 0;
+		int timeout = TIMEOUT_MS + window * asdp_memory_timeout_ms;
+		for (; n < window && issued < count; n++) {
+			uint16_t size = MIN(count - issued, max_words);
+			requests[n].tag = asdp_next_tag++;
+			requests[n].count = size;
+			memset(dap->command, 0, 14);
+			dap->command[0] = asdp_memory_id;
+			dap->command[1] = write ? 1 : 0;
+			h_u16_to_le(dap->command + 2, requests[n].tag);
+			dap->command[4] = tap->ir_length;
+			h_u32_to_le(dap->command + 6, address + issued * 4);
+			h_u16_to_le(dap->command + 10, size);
+			h_u16_to_le(dap->command + 12, asdp_memory_timeout_ms);
+			if (write) {
+				for (uint16_t j = 0; j < size; j++)
+					h_u32_to_le(dap->command + 14 + 4 * j, write_words[issued + j]);
+			}
+			dap->pending_fifo_put_idx = n;
+			if (dap->backend->write(dap, 14 + (write ? 4 * size : 0), timeout) < 0)
+				goto transport_error;
+			issued += size;
+		}
+		for (unsigned int i = 0; i < n; i++) {
+			dap->pending_fifo_get_idx = i;
+			int length = dap->backend->read(dap, timeout, CMSIS_DAP_BLOCKING);
+			if (length < 0)
+				goto transport_error;
+			uint8_t *response = dap->response;
+			uint16_t done = length >= 8 ? le_to_h_u16(response + 4) : 0;
+			uint8_t status = length >= 8 ? response[1] : 0xff;
+			uint8_t phase = length >= 8 ? response[6] : 0xff;
+			bool valid = length >= 8 && response[0] == asdp_memory_id &&
+				le_to_h_u16(response + 2) == requests[i].tag &&
+				response[7] == (write ? 1 : 0) && done <= requests[i].count &&
+				(unsigned int)length >= 8u + (write ? 0 : 4u * done);
+			if (status == 0)
+				valid = valid && done == requests[i].count && !phase;
+			else if (status >= 1 && status <= 3)
+				valid = valid && !done && !phase;
+			else if (status == 4)
+				valid = valid && phase <= 2 &&
+					(done < requests[i].count || phase == 0);
+			else if (status == 5)
+				valid = valid && done < requests[i].count && (phase == 1 || phase == 2);
+			else
+				valid = false;
+			if (!valid) {
+				LOG_ERROR("Malformed ASDP memory response for tag %u", requests[i].tag);
+				retval = ERROR_JTAG_DEVICE_ERROR;
+				continue;
+			}
+			if (retval == ERROR_OK) {
+				if (!write) {
+					for (uint16_t j = 0; j < done; j++)
+						read_words[*completed + j] = le_to_h_u32(response + 8 + j * 4);
+				}
+				*completed += done;
+			}
+			if (status && retval == ERROR_OK) {
+				if (status == 4 && done == requests[i].count)
+					LOG_ERROR("ASDP memory %s cleanup failed after %u words completed",
+						write ? "write" : "read", *completed);
+				else
+					LOG_ERROR("ASDP memory %s failed at 0x%08" PRIx32
+						" (status %u, phase %u, %u words completed)",
+						write ? "write" : "read", address + *completed * 4,
+						status, phase, *completed);
+				if (write && done < requests[i].count)
+					LOG_ERROR("The interrupted write word may have changed; no retry performed");
+				retval = status == 5 ? ERROR_TARGET_TIMEOUT : ERROR_JTAG_DEVICE_ERROR;
+			}
+			keep_alive();
+		}
+	}
+	dap->pending_fifo_put_idx = dap->pending_fifo_get_idx = 0;
+	if (retval == ERROR_OK) {
+		memset(tap->cur_instr, 0, DIV_ROUND_UP(tap->ir_length, 8));
+		buf_set_u32(tap->cur_instr, 0, tap->ir_length, 4);
+		tap->bypass = false;
+		tap_set_state(TAP_IDLE);
+		tap_set_end_state(TAP_IDLE);
+	} else {
+		asdp_connected = false;
+		memset(tap->cur_instr, 0xff, DIV_ROUND_UP(tap->ir_length, 8));
+	}
+	return retval;
+
+transport_error:
+	LOG_ERROR("ASDP memory transport failed; aborting without retry");
+	dap->backend->cancel_all(dap);
+	dap->pending_fifo_put_idx = dap->pending_fifo_get_idx = 0;
+	asdp_connected = false;
+	asdp_transport_error = true;
+	memset(tap->cur_instr, 0xff, DIV_ROUND_UP(tap->ir_length, 8));
+	return ERROR_JTAG_DEVICE_ERROR;
+}
+
+static int cmsis_dap_asdp_read_memory(struct jtag_tap *tap, uint32_t address,
+		uint32_t count, uint32_t *words, uint32_t *completed)
+{
+	return cmsis_dap_asdp_transfer_memory(tap, address, count, words, NULL, completed);
+}
+
+static int cmsis_dap_asdp_write_memory(struct jtag_tap *tap, uint32_t address,
+		uint32_t count, const uint32_t *words, uint32_t *completed)
+{
+	return cmsis_dap_asdp_transfer_memory(tap, address, count, NULL, words, completed);
 }
 
 static int cmsis_dap_asdp_tms(unsigned int count, const uint8_t *sequence)
@@ -517,7 +747,7 @@ static int cmsis_dap_asdp_tms(unsigned int count, const uint8_t *sequence)
 		unsigned int bits = MIN(count - offset, 256);
 		bits = MIN(bits, (cmsis_dap_handle->packet_usable_size - 2) * 8);
 		uint8_t *command = cmsis_dap_handle->command;
-		command[0] = CMD_ASDP_TMS_SEQUENCE;
+		command[0] = asdp_tms_id;
 		command[1] = bits == 256 ? 0 : bits;
 		memset(command + 2, 0, DIV_ROUND_UP(bits, 8));
 		bit_copy(command + 2, 0, sequence, offset, bits);
@@ -1508,6 +1738,10 @@ static int cmsis_dap_swd_open(void)
 static int cmsis_dap_init(void)
 {
 	uint8_t *data;
+	asdp_transport_error = false;
+	asdp_identified = asdp_connected = false;
+	asdp_max_read_words = 0;
+	asdp_max_write_words = 0;
 
 	if (andes_sdp && swd_mode) {
 		LOG_ERROR("Andes SDP requires 'transport select jtag'");
@@ -1531,15 +1765,11 @@ static int cmsis_dap_init(void)
 	if (retval != ERROR_OK)
 		goto init_err;
 
-	if (andes_sdp) {
-		retval = cmsis_dap_asdp_connect();
-		if (retval != ERROR_OK)
-			goto init_err;
-	} else if (swd_mode) {
+	if (!andes_sdp && swd_mode) {
 		retval = cmsis_dap_swd_open();
 		if (retval != ERROR_OK)
 			return retval;
-	} else {
+	} else if (!andes_sdp) {
 		/* Connect in JTAG mode */
 		if (!(cmsis_dap_handle->caps & INFO_CAPS_JTAG)) {
 			LOG_ERROR("CMSIS-DAP: JTAG not supported");
@@ -1577,7 +1807,7 @@ static int cmsis_dap_init(void)
 	/* Maximal number of transfers which fit to one packet:
 	 * Limited by response size: 3 bytes of response header + 4 per read
 	 * Plus writes to full command size: 3 bytes cmd header + 1 per read + 5 per write */
-	if (andes_sdp && cmsis_dap_handle->packet_usable_size < 14) {
+	if (andes_sdp && cmsis_dap_handle->packet_usable_size < 20) {
 		LOG_ERROR("ASDP packet size is too small");
 		retval = ERROR_JTAG_DEVICE_ERROR;
 		goto init_err;
@@ -1597,7 +1827,7 @@ static int cmsis_dap_init(void)
 	if (data[0] == 1) { /* byte */
 		unsigned int pkt_cnt = data[1];
 		if (pkt_cnt > 1)
-			cmsis_dap_handle->packet_count = MIN(MAX_PENDING_REQUESTS, pkt_cnt);
+			cmsis_dap_handle->packet_count = MIN(andes_sdp ? MAX_PENDING_REQUESTS : 4, pkt_cnt);
 
 		LOG_DEBUG("CMSIS-DAP: Packet Count = %u", pkt_cnt);
 	}
@@ -1611,6 +1841,11 @@ static int cmsis_dap_init(void)
 			retval = ERROR_FAIL;
 			goto init_err;
 		}
+	}
+	if (andes_sdp) {
+		retval = cmsis_dap_asdp_connect();
+		if (retval != ERROR_OK)
+			goto init_err;
 	}
 
 	/* Intentionally not checked for error, just logs an info message
@@ -1679,25 +1914,29 @@ static int cmsis_dap_quit(void)
 {
 	if (!cmsis_dap_handle)
 		return ERROR_OK;
+	int retval = ERROR_OK;
 	if (andes_sdp) {
-		if (asdp_identified) {
-			cmsis_dap_handle->command[0] = CMD_ASDP_DISCONNECT;
-			cmsis_dap_asdp_xfer(1, 2, 0);
+		if (asdp_identified && !asdp_transport_error) {
+			retval = cmsis_dap_asdp_rate(0);
 		}
 		asdp_connected = false;
 		asdp_identified = false;
 		asdp_actual_hz = 0;
+		asdp_max_read_words = 0;
+		asdp_max_write_words = 0;
 	} else {
 		cmsis_dap_cmd_dap_disconnect();
 	}
 
 	/* Both LEDs off */
-	cmsis_dap_cmd_dap_led(LED_ID_RUN, LED_OFF);
-	cmsis_dap_cmd_dap_led(LED_ID_CONNECT, LED_OFF);
+	if (!asdp_transport_error && retval == ERROR_OK) {
+		cmsis_dap_cmd_dap_led(LED_ID_RUN, LED_OFF);
+		cmsis_dap_cmd_dap_led(LED_ID_CONNECT, LED_OFF);
+	}
 
 	cmsis_dap_close(cmsis_dap_handle);
 
-	return ERROR_OK;
+	return retval;
 }
 
 static int cmsis_dap_reset(int trst, int srst)
@@ -1832,7 +2071,7 @@ static int cmsis_dap_flush(void)
 
 	/* prepare CMSIS-DAP packet */
 	uint8_t *command = cmsis_dap_handle->command;
-	command[0] = andes_sdp ? CMD_ASDP_JTAG_SEQUENCE : CMD_DAP_JTAG_SEQ;
+	command[0] = andes_sdp ? asdp_jtag_id : CMD_DAP_JTAG_SEQ;
 	command[1] = queued_seq_count;
 	memcpy(&command[2], queued_seq_buf, queued_seq_buf_end);
 
@@ -2333,7 +2572,7 @@ static int cmsis_dap_speed(int speed)
 		int retval = cmsis_dap_flush();
 		if (retval != ERROR_OK)
 			return retval;
-		return cmsis_dap_asdp_rate(CMD_ASDP_CLOCK, speed);
+		return cmsis_dap_asdp_rate(speed);
 	}
 	return cmsis_dap_cmd_dap_swj_clock(speed);
 }
@@ -2677,6 +2916,8 @@ static const struct swd_driver cmsis_dap_swd_driver = {
 static struct jtag_interface cmsis_dap_interface = {
 	.supported = DEBUG_CAP_TMS_SEQ,
 	.execute_queue = cmsis_dap_execute_queue,
+	.nds32_read_memory = cmsis_dap_asdp_read_memory,
+	.nds32_write_memory = cmsis_dap_asdp_write_memory,
 };
 
 struct adapter_driver cmsis_dap_adapter_driver = {

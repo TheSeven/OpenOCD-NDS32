@@ -205,6 +205,14 @@ struct jtag_interface {
 	 */
 
 	int (*execute_queue)(struct jtag_command *cmd_queue);
+
+	/* Optional NDS32 EDM bus transfers, using numeric words and the valid
+	 * completed prefix even on failure. Unsupported is returned before any
+	 * target access; other failures must not trigger a fallback/retry. */
+	int (*nds32_read_memory)(struct jtag_tap *tap, uint32_t address,
+		uint32_t count, uint32_t *words, uint32_t *completed);
+	int (*nds32_write_memory)(struct jtag_tap *tap, uint32_t address,
+		uint32_t count, const uint32_t *words, uint32_t *completed);
 };
 
 /**
