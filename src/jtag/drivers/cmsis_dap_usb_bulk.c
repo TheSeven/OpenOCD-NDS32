@@ -53,6 +53,7 @@ struct cmsis_dap_backend_data {
 	unsigned int ep_in;
 	int interface;
 	bool control;
+	unsigned int ep_out_max_packet;
 
 	struct cmsis_dap_bulk_transfer command_transfers[MAX_PENDING_REQUESTS];
 	struct cmsis_dap_bulk_transfer response_transfers[MAX_PENDING_REQUESTS];
@@ -400,6 +401,7 @@ static int cmsis_dap_usb_open_common(struct cmsis_dap *dap, const uint16_t vids[
 			dap->bdata->ep_in = ep_in;
 			dap->bdata->interface = interface_num;
 			dap->bdata->control = control;
+			dap->bdata->ep_out_max_packet = packet_size;
 
 			for (unsigned int idx = 0; idx < MAX_PENDING_REQUESTS; idx++) {
 				dap->bdata->command_transfers[idx].status = CMSIS_DAP_TRANSFER_IDLE;
@@ -491,6 +493,11 @@ static void LIBUSB_CALL cmsis_dap_usb_callback(struct libusb_transfer *transfer)
 	} else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT) {
 		tr->status = ERROR_TIMEOUT_REACHED;
 	} else {
+		LOG_DEBUG("USB transfer failed: %s",
+			libusb_error_name(transfer->status == LIBUSB_TRANSFER_STALL ?
+				LIBUSB_ERROR_PIPE : transfer->status == LIBUSB_TRANSFER_NO_DEVICE ?
+				LIBUSB_ERROR_NO_DEVICE : transfer->status == LIBUSB_TRANSFER_OVERFLOW ?
+				LIBUSB_ERROR_OVERFLOW : LIBUSB_ERROR_IO));
 		tr->status = ERROR_JTAG_DEVICE_ERROR;
 	}
 }
@@ -660,8 +667,11 @@ static int cmsis_dap_usb_alloc(struct cmsis_dap *dap, unsigned int pkt_sz)
 
 	dap->packet_size = pkt_sz;
 	dap->packet_buffer_size = pkt_sz;
-	/* Only bulk transfers need to avoid a terminating zero-length packet. */
-	dap->packet_usable_size = dap->bdata->control ? pkt_sz : pkt_sz - 1;
+	/* A bulk command filling a multi-USB-packet DAP packet would need a
+	 * terminating zero-length packet. A DAP packet that is exactly one USB
+	 * packet is complete without one. */
+	dap->packet_usable_size = dap->bdata->control ||
+		pkt_sz == dap->bdata->ep_out_max_packet ? pkt_sz : pkt_sz - 1;
 
 	dap->command = dap->packet_buffer;
 	dap->response = dap->packet_buffer;
