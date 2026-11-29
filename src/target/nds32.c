@@ -106,13 +106,41 @@ static int nds32_get_core_reg(struct reg *reg)
 	return retval;
 }
 
+/* Without FPCFG.DP, FMFDR/FMTDR are unavailable: FDn is FS(2n):FS(2n+1),
+ * with FS(2n) as the most significant half. */
+static int nds32_read_fdr(struct nds32 *nds32, uint32_t num, uint64_t *val)
+{
+	struct aice_port_s *aice = target_to_aice(nds32->target);
+	uint32_t high, low;
+
+	if (nds32->fpu_dp)
+		return aice_read_reg_64(aice, num, val);
+
+	uint32_t fs = FS0 + 2 * (num - FD0);
+	CHECK_RETVAL(aice_read_register(aice, fs, &high));
+	CHECK_RETVAL(aice_read_register(aice, fs + 1, &low));
+	*val = ((uint64_t)high << 32) | low;
+	return ERROR_OK;
+}
+
+static int nds32_write_fdr(struct nds32 *nds32, uint32_t num, uint64_t val)
+{
+	struct aice_port_s *aice = target_to_aice(nds32->target);
+
+	if (nds32->fpu_dp)
+		return aice_write_reg_64(aice, num, val);
+
+	uint32_t fs = FS0 + 2 * (num - FD0);
+	CHECK_RETVAL(aice_write_register(aice, fs, val >> 32));
+	return aice_write_register(aice, fs + 1, (uint32_t)val);
+}
+
 static int nds32_get_core_reg_64(struct reg *reg)
 {
 	int retval;
 	struct nds32_reg *reg_arch_info = reg->arch_info;
 	struct target *target = reg_arch_info->target;
 	struct nds32 *nds32 = target_to_nds32(target);
-	struct aice_port_s *aice = target_to_aice(target);
 
 	if (target->state != TARGET_HALTED) {
 		LOG_ERROR("Target not halted");
@@ -131,7 +159,7 @@ static int nds32_get_core_reg_64(struct reg *reg)
 				&& ((reg_arch_info->num >= FD0) && (reg_arch_info->num <= FD31))) {
 			retval = ERROR_OK;
 		} else {
-			retval = aice_read_reg_64(aice, reg_arch_info->num, &val);
+			retval = nds32_read_fdr(nds32, reg_arch_info->num, &val);
 		}
 		buf_set_u64(reg_arch_info->value, 0, 64, val);
 	}
@@ -549,6 +577,30 @@ int nds32_set_mapped_reg(struct nds32 *nds32, unsigned regnum, uint32_t value)
 	return r->type->set(r, set_value);
 }
 
+/** mark a cached register dirty so nds32_restore_context writes it back */
+int nds32_touch_mapped_reg(struct nds32 *nds32, unsigned regnum)
+{
+	uint32_t value;
+	CHECK_RETVAL(nds32_get_mapped_reg(nds32, regnum, &value));
+	nds32_reg_current(nds32, regnum)->dirty = true;
+	return ERROR_OK;
+}
+
+/** update a cached register without side effects, written back by
+ * nds32_restore_context only if the value changed */
+int nds32_set_mapped_reg_deferred(struct nds32 *nds32, unsigned regnum, uint32_t value)
+{
+	uint32_t old_value;
+	CHECK_RETVAL(nds32_get_mapped_reg(nds32, regnum, &old_value));
+	if (old_value == value)
+		return ERROR_OK;
+	struct reg *r = nds32_reg_current(nds32, regnum);
+	buf_set_u32(r->value, 0, 32, value);
+	r->valid = true;
+	r->dirty = true;
+	return ERROR_OK;
+}
+
 /** get general register list */
 static int nds32_get_general_reg_list(struct nds32 *nds32,
 		struct reg **reg_list[], int *reg_list_size)
@@ -571,6 +623,75 @@ static int nds32_get_general_reg_list(struct nds32 *nds32,
 	*reg_list_size = current_idx;
 
 	return ERROR_OK;
+}
+
+int nds32_prefetch_reg_list(struct nds32 *nds32,
+		struct reg **reg_list, int reg_list_size)
+{
+	struct target *target = nds32->target;
+	if (target->state != TARGET_HALTED || reg_list_size <= 0)
+		return ERROR_OK;
+
+	uint32_t *nums = calloc(reg_list_size, sizeof(*nums));
+	uint32_t *values = calloc(reg_list_size, sizeof(*values));
+	struct reg **regs = calloc(reg_list_size, sizeof(*regs));
+	if (!nums || !values || !regs) {
+		free(nums);
+		free(values);
+		free(regs);
+		LOG_ERROR("Unable to allocate NDS32 register batch");
+		return ERROR_FAIL;
+	}
+
+	unsigned int count = 0;
+	for (int i = 0; i < reg_list_size; i++) {
+		struct reg *reg = reg_list[i];
+		if (!reg || reg->hidden || reg->valid || reg->size != 32)
+			continue;
+		struct nds32_reg *arch_info = reg->arch_info;
+		if (!arch_info->enable)
+			continue;
+		int mapped_regnum = nds32->register_map(nds32, arch_info->num);
+		if ((!nds32->fpu_enable &&
+				nds32_reg_type(mapped_regnum) == NDS32_REG_TYPE_FPU) ||
+				(!nds32->audio_enable &&
+				nds32_reg_type(mapped_regnum) == NDS32_REG_TYPE_AUMR))
+			continue;
+		nums[count] = mapped_regnum;
+		regs[count] = reg;
+		count++;
+	}
+
+	int retval = count ? aice_read_registers(target_to_aice(target),
+		nums, values, count) : ERROR_NOT_IMPLEMENTED;
+	if (retval == ERROR_NOT_IMPLEMENTED) {
+		free(nums);
+		free(values);
+		free(regs);
+		return ERROR_OK;
+	}
+	if (retval == ERROR_OK) {
+		for (unsigned int i = 0; i < count; i++) {
+			struct nds32_reg *arch_info = regs[i]->arch_info;
+			buf_set_u32(arch_info->value, 0, 32, values[i]);
+			regs[i]->valid = true;
+			regs[i]->dirty = false;
+		}
+	}
+	free(nums);
+	free(values);
+	free(regs);
+	return retval;
+}
+
+int nds32_prefetch_mapped_regs(struct nds32 *nds32, const unsigned *regnums, int count)
+{
+	struct reg *regs[32];
+	if (count > (int)ARRAY_SIZE(regs))
+		return ERROR_FAIL;
+	for (int i = 0; i < count; i++)
+		regs[i] = nds32_reg_current(nds32, regnums[i]);
+	return nds32_prefetch_reg_list(nds32, regs, count);
 }
 
 /** get all register list */
@@ -606,8 +727,18 @@ int nds32_get_gdb_reg_list(struct target *target,
 	switch (reg_class) {
 		case REG_CLASS_ALL:
 			return nds32_get_all_reg_list(nds32, reg_list, reg_list_size);
-		case REG_CLASS_GENERAL:
-			return nds32_get_general_reg_list(nds32, reg_list, reg_list_size);
+		case REG_CLASS_GENERAL: {
+			int retval = nds32_get_general_reg_list(nds32, reg_list, reg_list_size);
+			if (retval != ERROR_OK)
+				return retval;
+			retval = nds32_prefetch_reg_list(nds32, *reg_list, *reg_list_size);
+			if (retval != ERROR_OK) {
+				free(*reg_list);
+				*reg_list = NULL;
+				*reg_list_size = 0;
+			}
+			return retval;
+		}
 		default:
 			return ERROR_FAIL;
 	}
@@ -1339,6 +1470,26 @@ static int nds32_init_option_registers(struct nds32 *nds32)
 	if (cpu_version->cop_fpu_extension || (misc_config->audio_isa != 0))
 		((struct nds32_reg *)reg_cache->reg_list[FUCPR].arch_info)->enable = true;
 
+	if (cpu_version->cop_fpu_extension) {
+		static const unsigned int fdr_count[] = { 4, 8, 16, 32 };
+		struct aice_port_s *aice = target_to_aice(nds32->target);
+		uint32_t fucpr_backup, fpcfg;
+
+		/* FMFCFG requires FUCPR.CP0EN */
+		CHECK_RETVAL(nds32_get_mapped_reg(nds32, FUCPR, &fucpr_backup));
+		if (!(fucpr_backup & 0x1))
+			CHECK_RETVAL(nds32_set_mapped_reg(nds32, FUCPR, fucpr_backup | 0x1));
+		int retval = aice_read_register(aice, FPCFG, &fpcfg);
+		if (!(fucpr_backup & 0x1))
+			nds32_set_mapped_reg(nds32, FUCPR, fucpr_backup);
+		CHECK_RETVAL(retval);
+
+		nds32->fpu_dp = fpcfg & 0x2;
+		/* GDB requires the FDRs; it derives FSRs from them as pseudo registers. */
+		for (unsigned int i = 0; i < fdr_count[(fpcfg >> 2) & 0x3]; i++)
+			((struct nds32_reg *)reg_cache->reg_list[FD0 + i].arch_info)->enable = true;
+	}
+
 	if (misc_config->audio_isa != 0) {
 		if (misc_config->audio_isa > 1) {
 			((struct nds32_reg *)reg_cache->reg_list[D0L24].arch_info)->enable = true;
@@ -1523,6 +1674,7 @@ int nds32_restore_context(struct target *target)
 	struct reg *reg;
 	struct nds32_reg *reg_arch_info;
 	unsigned int i;
+	int retval = ERROR_OK;
 
 	LOG_DEBUG("-");
 
@@ -1531,32 +1683,58 @@ int nds32_restore_context(struct target *target)
 		return ERROR_TARGET_NOT_HALTED;
 	}
 
+	uint32_t *nums = calloc(reg_cache->num_regs, sizeof(*nums));
+	uint32_t *values = calloc(reg_cache->num_regs, sizeof(*values));
+	struct reg **regs = calloc(reg_cache->num_regs, sizeof(*regs));
+	if (!nums || !values || !regs) {
+		free(nums);
+		free(values);
+		free(regs);
+		LOG_ERROR("Unable to allocate NDS32 register batch");
+		return ERROR_FAIL;
+	}
+	unsigned int count = 0;
+
 	/* check if there are dirty registers */
 	for (i = 0; i < reg_cache->num_regs; i++) {
 		reg = &(reg_cache->reg_list[i]);
-		if (reg->dirty == true) {
-			if (reg->valid == true) {
+		if (!reg->dirty || !reg->valid)
+			continue;
 
-				LOG_DEBUG("examining dirty reg: %s", reg->name);
-				LOG_DEBUG("writing register %d with value 0x%8.8" PRIx32,
-						i, buf_get_u32(reg->value, 0, 32));
+		reg_arch_info = reg->arch_info;
+		LOG_DEBUG("writing dirty register %s with value 0x%8.8" PRIx32,
+				reg->name, buf_get_u32(reg->value, 0, 32));
 
-				reg_arch_info = reg->arch_info;
-				if (reg_arch_info->num >= FD0 && reg_arch_info->num <= FD31) {
-					uint64_t val = buf_get_u64(reg_arch_info->value, 0, 64);
-					aice_write_reg_64(aice, reg_arch_info->num, val);
-				} else {
-					uint32_t val = buf_get_u32(reg_arch_info->value, 0, 32);
-					aice_write_register(aice, reg_arch_info->num, val);
-				}
-
-				reg->valid = true;
-				reg->dirty = false;
-			}
+		if (reg_arch_info->num >= FD0 && reg_arch_info->num <= FD31) {
+			uint64_t val = buf_get_u64(reg_arch_info->value, 0, 64);
+			nds32_write_fdr(nds32, reg_arch_info->num, val);
+			reg->dirty = false;
+		} else {
+			nums[count] = reg_arch_info->num;
+			values[count] = buf_get_u32(reg_arch_info->value, 0, 32);
+			regs[count] = reg;
+			count++;
 		}
 	}
 
-	return ERROR_OK;
+	if (count) {
+		retval = aice_write_registers(aice, nums, values, count);
+		if (retval == ERROR_NOT_IMPLEMENTED) {
+			retval = ERROR_OK;
+			for (i = 0; i < count; i++) {
+				int r = aice_write_register(aice, nums[i], values[i]);
+				if (r != ERROR_OK && retval == ERROR_OK)
+					retval = r;
+			}
+		}
+		for (i = 0; i < count; i++)
+			regs[i]->dirty = false;
+	}
+
+	free(nums);
+	free(values);
+	free(regs);
+	return retval;
 }
 
 int nds32_edm_config(struct nds32 *nds32)
@@ -1774,14 +1952,14 @@ int nds32_step(struct target *target, bool current,
 
 	LOG_DEBUG("STEP PC %08" TARGET_PRIxADDR "%s", address, !current ? "!" : "");
 
-	/** set DSSIM */
+	/** set DSSIM, written back with the rest of the context */
 	uint32_t ir14_value;
 	nds32_get_mapped_reg(nds32, IR14, &ir14_value);
 	if (nds32->step_isr_enable)
 		ir14_value |= (0x1 << 31);
 	else
 		ir14_value &= ~(0x1 << 31);
-	nds32_set_mapped_reg(nds32, IR14, ir14_value);
+	nds32_set_mapped_reg_deferred(nds32, IR14, ir14_value);
 
 	/* check hit_syscall before leave_debug_state() because
 	 * leave_debug_state() may clear hit_syscall flag */
@@ -1827,14 +2005,14 @@ static int nds32_step_without_watchpoint(struct nds32 *nds32)
 		return ERROR_TARGET_NOT_HALTED;
 	}
 
-	/** set DSSIM */
+	/** set DSSIM, written back with the rest of the context */
 	uint32_t ir14_value;
 	nds32_get_mapped_reg(nds32, IR14, &ir14_value);
 	if (nds32->step_isr_enable)
 		ir14_value |= (0x1 << 31);
 	else
 		ir14_value &= ~(0x1 << 31);
-	nds32_set_mapped_reg(nds32, IR14, ir14_value);
+	nds32_set_mapped_reg_deferred(nds32, IR14, ir14_value);
 
 	/********* TODO: maybe create another function to handle this part */
 	CHECK_RETVAL(nds32->leave_debug_state(nds32, false));

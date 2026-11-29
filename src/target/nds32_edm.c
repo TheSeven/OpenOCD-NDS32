@@ -35,6 +35,7 @@ struct aice_nds32_info {
 	uint32_t edm_ctl_backup;
 	bool host_dtr_valid;
 	bool target_dtr_valid;
+	bool step_pending;
 	bool handling_suppressed_exception;
 	enum aice_target_endian data_endian;
 	enum nds_memory_access access_channel;
@@ -50,6 +51,7 @@ static int aice_read_reg(uint32_t coreid, uint32_t num, uint32_t *val);
 static int aice_write_reg(uint32_t coreid, uint32_t num, uint32_t val);
 static int aice_check_dbger(uint32_t coreid, uint32_t expect_status);
 static int nds32_edm_state(uint32_t coreid, enum aice_target_state_s *state);
+static int nds32_edm_set_single_step(uint32_t coreid, bool enable);
 typedef int (*read_mem_func_t)(uint32_t, uint32_t, uint32_t *);
 typedef int (*write_mem_func_t)(uint32_t, uint32_t, uint32_t);
 
@@ -115,8 +117,115 @@ static int check_privilege(uint32_t coreid, uint32_t dbger_value)
 	return ERROR_OK;
 }
 
+static void nds32_edm_edmx_append_exec(uint8_t *operations, unsigned int *offset,
+		uint8_t flags, uint8_t repeat, const uint32_t *instructions,
+		const uint32_t *dtr_values)
+{
+	operations[(*offset)++] = 0x10;
+	operations[(*offset)++] = flags;
+	operations[(*offset)++] = repeat;
+	for (unsigned int i = 0; i < 4; i++) {
+		h_u32_to_le(operations + *offset, instructions[i]);
+		*offset += 4;
+	}
+	if (flags & 1) {
+		for (unsigned int i = 0; i < repeat; i++) {
+			h_u32_to_le(operations + *offset, dtr_values[i]);
+			*offset += 4;
+		}
+	}
+}
+
+/* While a suppressed exception is being handled, its DBGER bit stays set. */
+static uint32_t nds32_edm_stop_mask(uint32_t coreid)
+{
+	if (core_info[coreid].handling_suppressed_exception)
+		return NDS_DBGER_ILL_SEC_ACC;
+	return NDS_DBGER_ALL_SUPRS_EX | NDS_DBGER_ILL_SEC_ACC;
+}
+
+static int nds32_edm_edmx_execute(uint32_t coreid, const uint8_t *operations,
+		uint8_t operations_size, uint8_t operation_count, uint8_t *output,
+		uint8_t output_capacity, uint8_t *output_size, uint8_t *completed_operations,
+		uint8_t *completed_iterations, uint8_t *failed_phase, uint8_t *final_ir,
+		uint32_t *condition)
+{
+	return nds32_jtag_edmx_execute(coreid, operations, operations_size,
+		operation_count, nds32_edm_stop_mask(coreid),
+		output, output_capacity, output_size, completed_operations,
+		completed_iterations, failed_phase, final_ir, condition);
+}
+
+static int nds32_edm_handle_edmx_stop(uint32_t coreid, uint32_t dbger_value)
+{
+	CHECK_RETVAL(check_suppressed_exception(coreid, dbger_value));
+	CHECK_RETVAL(check_privilege(coreid, dbger_value));
+	return ERROR_TARGET_FAILURE;
+}
+
+static void nds32_edm_read_reg_instructions(uint32_t num, uint32_t instructions[4])
+{
+	if (nds32_reg_type(num) == NDS32_REG_TYPE_GPR) {
+		instructions[0] = MTSR_DTR(num);
+		instructions[1] = DSB;
+		instructions[2] = NOP;
+		instructions[3] = BEQ_MINUS_12;
+	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_SPR) {
+		instructions[0] = MFUSR_G0(0, nds32_reg_sr_index(num));
+		instructions[1] = MTSR_DTR(0);
+		instructions[2] = DSB;
+		instructions[3] = BEQ_MINUS_12;
+	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_AUMR) {
+		if ((num >= CB_CTL) && (num <= CBE3))
+			instructions[0] = AMFAR2(0, nds32_reg_sr_index(num));
+		else
+			instructions[0] = AMFAR(0, nds32_reg_sr_index(num));
+		instructions[1] = MTSR_DTR(0);
+		instructions[2] = DSB;
+		instructions[3] = BEQ_MINUS_12;
+	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_FPU) {
+		if (num == FPCSR) {
+			instructions[0] = FMFCSR;
+		} else if (num == FPCFG) {
+			instructions[0] = FMFCFG;
+		} else if (num >= FS0 && num <= FS31) {
+			instructions[0] = FMFSR(0, nds32_reg_sr_index(num));
+		} else if (num >= FD0 && num <= FD31) {
+			instructions[0] = FMFDR(0, nds32_reg_sr_index(num));
+		}
+		instructions[1] = MTSR_DTR(0);
+		instructions[2] = DSB;
+		instructions[3] = BEQ_MINUS_12;
+	} else {
+		instructions[0] = MFSR(0, nds32_reg_sr_index(num));
+		instructions[1] = MTSR_DTR(0);
+		instructions[2] = DSB;
+		instructions[3] = BEQ_MINUS_12;
+	}
+}
+
 static int aice_execute_dim(uint32_t coreid, uint32_t *insts, uint8_t n_inst)
 {
+	if (n_inst == 4) {
+		uint8_t operations[19];
+		unsigned int offset = 0;
+		nds32_edm_edmx_append_exec(operations, &offset, 0, 1, insts, NULL);
+		uint8_t output_size, completed_operations, completed_iterations;
+		uint8_t failed_phase, final_ir;
+		uint32_t condition;
+		int result = nds32_edm_edmx_execute(coreid, operations, offset, 1,
+			NULL, 0, &output_size, &completed_operations, &completed_iterations,
+			&failed_phase, &final_ir, &condition);
+		if (result != ERROR_NOT_IMPLEMENTED) {
+			if (result == ERROR_TARGET_FAILURE)
+				return nds32_edm_handle_edmx_stop(coreid, condition);
+			if (result != ERROR_OK)
+				LOG_ERROR("<-- TARGET ERROR! EDMX DIM execution failed at phase %u. -->",
+					failed_phase);
+			return result;
+		}
+	}
+
 	/** fill DIM */
 	if (aice_write_dim(coreid, insts, n_inst) != ERROR_OK)
 		return ERROR_FAIL;
@@ -143,65 +252,216 @@ static int aice_execute_dim(uint32_t coreid, uint32_t *insts, uint8_t n_inst)
 	return ERROR_OK;
 }
 
+#define NDS32_EDMX_PAYLOAD 52 /* 64-byte packet minus the 12-byte header */
+#define NDS32_EDMX_MAX_OPERATIONS 16
+#define NDS32_EDMX_MAX_REQUESTS 16
+
+/* Operations packed greedily into consecutive requests of one EDMX batch.
+ * The probe's stop latch rejects every request after a failed one. */
+struct nds32_edm_seq {
+	struct nds32_edm_request requests[NDS32_EDMX_MAX_REQUESTS];
+	uint8_t operations[NDS32_EDMX_MAX_REQUESTS][NDS32_EDMX_PAYLOAD];
+	uint8_t outputs[NDS32_EDMX_MAX_REQUESTS][NDS32_EDMX_PAYLOAD];
+	unsigned int count;
+	uint32_t stop_mask;
+};
+
+struct nds32_edm_seq_ref {
+	unsigned int request;
+	unsigned int output;
+};
+
+static void nds32_edm_seq_init(uint32_t coreid, struct nds32_edm_seq *seq)
+{
+	seq->count = 0;
+	seq->stop_mask = nds32_edm_stop_mask(coreid);
+}
+
+static uint8_t *nds32_edm_seq_op(struct nds32_edm_seq *seq, unsigned int size,
+		unsigned int output_size, struct nds32_edm_seq_ref *ref)
+{
+	struct nds32_edm_request *request = seq->count ?
+		&seq->requests[seq->count - 1] : NULL;
+	if (!request || request->operations_size + size > NDS32_EDMX_PAYLOAD ||
+			request->output_capacity + output_size > NDS32_EDMX_PAYLOAD ||
+			request->operation_count == NDS32_EDMX_MAX_OPERATIONS) {
+		assert(seq->count < NDS32_EDMX_MAX_REQUESTS);
+		request = &seq->requests[seq->count];
+		memset(request, 0, sizeof(*request));
+		request->operations = seq->operations[seq->count];
+		request->output = seq->outputs[seq->count];
+		request->stop_mask = seq->stop_mask;
+		seq->count++;
+	}
+	uint8_t *operation = seq->operations[seq->count - 1] + request->operations_size;
+	if (ref) {
+		ref->request = seq->count - 1;
+		ref->output = request->output_capacity;
+	}
+	request->operations_size += size;
+	request->output_capacity += output_size;
+	request->operation_count++;
+	return operation;
+}
+
+static void nds32_edm_seq_exec(struct nds32_edm_seq *seq, uint8_t flags,
+		const uint32_t instructions[4], uint32_t dtr_value,
+		struct nds32_edm_seq_ref *ref)
+{
+	uint8_t *operation = nds32_edm_seq_op(seq, (flags & 1) ? 23 : 19,
+		(flags & 2) ? 4 : 0, ref);
+	unsigned int offset = 0;
+	nds32_edm_edmx_append_exec(operation, &offset, flags, 1, instructions,
+		&dtr_value);
+}
+
+static void nds32_edm_seq_write(struct nds32_edm_seq *seq, uint8_t opcode,
+		uint8_t reg, uint32_t value)
+{
+	uint8_t *operation = nds32_edm_seq_op(seq, 6, 0, NULL);
+	operation[0] = opcode;
+	operation[1] = reg;
+	h_u32_to_le(operation + 2, value);
+}
+
+static void nds32_edm_seq_read(struct nds32_edm_seq *seq, uint8_t opcode,
+		uint8_t reg, struct nds32_edm_seq_ref *ref)
+{
+	uint8_t *operation = nds32_edm_seq_op(seq, 2, 4, ref);
+	operation[0] = opcode;
+	operation[1] = reg;
+}
+
+static void nds32_edm_seq_check_misc(struct nds32_edm_seq *seq, uint8_t reg,
+		uint32_t mask, uint32_t expected)
+{
+	uint8_t *operation = nds32_edm_seq_op(seq, 11, 0, NULL);
+	operation[0] = 0x07;
+	operation[1] = 0; /* MISC read, no polling. */
+	operation[2] = reg;
+	h_u32_to_le(operation + 3, mask);
+	h_u32_to_le(operation + 7, expected);
+}
+
+static uint32_t nds32_edm_seq_value(const struct nds32_edm_seq *seq,
+		const struct nds32_edm_seq_ref *ref)
+{
+	return le_to_h_u32(seq->outputs[ref->request] + ref->output);
+}
+
+/* Returns ERROR_NOT_IMPLEMENTED only before any wire activity. On failure,
+ * *failed is the first failed request; later requests did not execute. */
+static int nds32_edm_seq_execute(uint32_t coreid, struct nds32_edm_seq *seq,
+		unsigned int *failed)
+{
+	*failed = 0;
+	if (!seq->count)
+		return ERROR_OK;
+	int result = nds32_jtag_edmx_execute_batch(coreid, seq->requests, seq->count);
+	if (result != ERROR_OK)
+		return result;
+	for (unsigned int i = 0; i < seq->count; i++) {
+		struct nds32_edm_request *request = &seq->requests[i];
+		*failed = i;
+		if (request->result != ERROR_OK)
+			return request->result;
+		if (request->completed_operations != request->operation_count ||
+				request->output_size != request->output_capacity) {
+			LOG_ERROR("Invalid EDMX result");
+			return ERROR_FAIL;
+		}
+	}
+	return ERROR_OK;
+}
+
+static bool nds32_edm_write_reg_instructions(uint32_t num, uint32_t instructions[4])
+{
+	instructions[0] = MFSR_DTR(0);
+	instructions[2] = DSB;
+	instructions[3] = BEQ_MINUS_12;
+	switch (nds32_reg_type(num)) {
+	case NDS32_REG_TYPE_GPR:
+		instructions[0] = MFSR_DTR(num);
+		instructions[1] = DSB;
+		instructions[2] = NOP;
+		return true;
+	case NDS32_REG_TYPE_SPR:
+		instructions[1] = MTUSR_G0(0, nds32_reg_sr_index(num));
+		return true;
+	case NDS32_REG_TYPE_AUMR:
+		if ((num >= CB_CTL) && (num <= CBE3))
+			instructions[1] = AMTAR2(0, nds32_reg_sr_index(num));
+		else
+			instructions[1] = AMTAR(0, nds32_reg_sr_index(num));
+		return true;
+	case NDS32_REG_TYPE_FPU:
+		if (num == FPCSR)
+			instructions[1] = FMTCSR;
+		else if (num >= FS0 && num <= FS31)
+			instructions[1] = FMTSR(0, nds32_reg_sr_index(num));
+		else if (num >= FD0 && num <= FD31)
+			instructions[1] = FMTDR(0, nds32_reg_sr_index(num));
+		else
+			return false; /* FPCFG is read-only. */
+		return true;
+	default:
+		instructions[1] = MTSR(0, nds32_reg_sr_index(num));
+		return true;
+	}
+}
+
+/* Each register is one EXEC moving the value through DTR, so a 64-byte
+ * request carries two registers. Non-GPR accesses clobber the real R0,
+ * which is restored from r0_backup before the core runs. */
+static int nds32_edm_access_regs_edmx(uint32_t coreid, const uint32_t *nums,
+		uint32_t *values, unsigned int count, bool write)
+{
+	struct nds32_edm_seq seq;
+	struct nds32_edm_seq_ref refs[2 * NDS32_EDMX_MAX_REQUESTS];
+	unsigned int done = 0;
+	while (done < count) {
+		unsigned int n = MIN(count - done, ARRAY_SIZE(refs));
+		nds32_edm_seq_init(coreid, &seq);
+		for (unsigned int i = 0; i < n; i++) {
+			uint32_t num = nums[done + i];
+			uint32_t instructions[4];
+			if (write) {
+				if (!nds32_edm_write_reg_instructions(num, instructions)) {
+					instructions[0] = instructions[1] = NOP;
+					instructions[2] = DSB;
+					instructions[3] = BEQ_MINUS_12;
+				}
+				nds32_edm_seq_exec(&seq, 1, instructions, values[done + i], NULL);
+			} else {
+				nds32_edm_read_reg_instructions(num, instructions);
+				nds32_edm_seq_exec(&seq, 2, instructions, 0, &refs[i]);
+			}
+		}
+		unsigned int failed;
+		int result = nds32_edm_seq_execute(coreid, &seq, &failed);
+		if (result == ERROR_TARGET_FAILURE)
+			return nds32_edm_handle_edmx_stop(coreid, seq.requests[failed].condition);
+		if (result != ERROR_OK)
+			return result;
+		if (!write) {
+			for (unsigned int i = 0; i < n; i++)
+				values[done + i] = nds32_edm_seq_value(&seq, &refs[i]);
+		}
+		done += n;
+	}
+	return ERROR_OK;
+}
+
 static int aice_read_reg(uint32_t coreid, uint32_t num, uint32_t *val)
 {
 	LOG_DEBUG("aice_read_reg, reg_no: 0x%08" PRIx32, num);
 
+	int edmx_result = nds32_edm_access_regs_edmx(coreid, &num, val, 1, false);
+	if (edmx_result != ERROR_NOT_IMPLEMENTED)
+		return edmx_result;
+
 	uint32_t instructions[4]; /** execute instructions in DIM */
-
-	if (nds32_reg_type(num) == NDS32_REG_TYPE_GPR) { /* general registers */
-		instructions[0] = MTSR_DTR(num);
-		instructions[1] = DSB;
-		instructions[2] = NOP;
-		instructions[3] = BEQ_MINUS_12;
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_SPR) { /* user special registers */
-		instructions[0] = MFUSR_G0(0, nds32_reg_sr_index(num));
-		instructions[1] = MTSR_DTR(0);
-		instructions[2] = DSB;
-		instructions[3] = BEQ_MINUS_12;
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_AUMR) { /* audio registers */
-		if ((num >= CB_CTL) && (num <= CBE3)) {
-			instructions[0] = AMFAR2(0, nds32_reg_sr_index(num));
-			instructions[1] = MTSR_DTR(0);
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		} else {
-			instructions[0] = AMFAR(0, nds32_reg_sr_index(num));
-			instructions[1] = MTSR_DTR(0);
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		}
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_FPU) { /* fpu registers */
-		if (num == FPCSR) {
-			instructions[0] = FMFCSR;
-			instructions[1] = MTSR_DTR(0);
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		} else if (num == FPCFG) {
-			instructions[0] = FMFCFG;
-			instructions[1] = MTSR_DTR(0);
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		} else {
-			if (num >= FS0 && num <= FS31) { /* single precision */
-				instructions[0] = FMFSR(0, nds32_reg_sr_index(num));
-				instructions[1] = MTSR_DTR(0);
-				instructions[2] = DSB;
-				instructions[3] = BEQ_MINUS_12;
-			} else if (num >= FD0 && num <= FD31) { /* double precision */
-				instructions[0] = FMFDR(0, nds32_reg_sr_index(num));
-				instructions[1] = MTSR_DTR(0);
-				instructions[2] = DSB;
-				instructions[3] = BEQ_MINUS_12;
-			}
-		}
-	} else { /* system registers */
-		instructions[0] = MFSR(0, nds32_reg_sr_index(num));
-		instructions[1] = MTSR_DTR(0);
-		instructions[2] = DSB;
-		instructions[3] = BEQ_MINUS_12;
-	}
-
+	nds32_edm_read_reg_instructions(num, instructions);
 	CHECK_RETVAL(aice_execute_dim(coreid, instructions, 4));
 
 	uint32_t value_edmsw = 0;
@@ -217,120 +477,127 @@ static int aice_read_reg(uint32_t coreid, uint32_t num, uint32_t *val)
 	return ERROR_OK;
 }
 
-static int nds32_edm_read_reg(uint32_t coreid, uint32_t num, uint32_t *val)
-{
-	LOG_DEBUG("nds32_edm_read_reg");
-
-	if (num == R0) {
-		*val = core_info[coreid].r0_backup;
-	} else if (num == R1) {
-		*val = core_info[coreid].r1_backup;
-	} else if (num == DR41) {
-		/* As target is halted, OpenOCD will backup DR41/DR42/DR43.
-		 * As user wants to read these registers, OpenOCD should return
-		 * the backup values, instead of reading the real values.
-		 * As user wants to write these registers, OpenOCD should write
-		 * to the backup values, instead of writing to real registers. */
-		*val = core_info[coreid].edmsw_backup;
-	} else if (num == DR42) {
-		*val = core_info[coreid].edm_ctl_backup;
-	} else if ((core_info[coreid].target_dtr_valid == true) && (num == DR43)) {
-		*val = core_info[coreid].target_dtr_backup;
-	} else {
-		return aice_read_reg(coreid, num, val);
-	}
-
-	return ERROR_OK;
-}
-
 static int aice_write_reg(uint32_t coreid, uint32_t num, uint32_t val)
 {
 	LOG_DEBUG("aice_write_reg, reg_no: 0x%08" PRIx32 ", value: 0x%08" PRIx32, num, val);
 
 	uint32_t instructions[4]; /** execute instructions in DIM */
-	uint32_t value_edmsw = 0;
+	if (!nds32_edm_write_reg_instructions(num, instructions))
+		return ERROR_OK;
+
+	int edmx_result = nds32_edm_access_regs_edmx(coreid, &num, &val, 1, true);
+	if (edmx_result != ERROR_NOT_IMPLEMENTED)
+		return edmx_result;
 
 	CHECK_RETVAL(aice_write_dtr(coreid, val));
+	uint32_t value_edmsw = 0;
 	CHECK_RETVAL(aice_read_edmsr(coreid, NDS_EDM_SR_EDMSW, &value_edmsw));
 	if (0 == (value_edmsw & NDS_EDMSW_RDV)) {
 		LOG_ERROR("<-- TARGET ERROR! AICE failed to write to the DTR register. -->");
 		return ERROR_FAIL;
 	}
+	return aice_execute_dim(coreid, instructions, 4);
+}
 
-	if (nds32_reg_type(num) == NDS32_REG_TYPE_GPR) { /* general registers */
-		instructions[0] = MFSR_DTR(num);
-		instructions[1] = DSB;
-		instructions[2] = NOP;
-		instructions[3] = BEQ_MINUS_12;
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_SPR) { /* user special registers */
-		instructions[0] = MFSR_DTR(0);
-		instructions[1] = MTUSR_G0(0, nds32_reg_sr_index(num));
-		instructions[2] = DSB;
-		instructions[3] = BEQ_MINUS_12;
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_AUMR) { /* audio registers */
-		if ((num >= CB_CTL) && (num <= CBE3)) {
-			instructions[0] = MFSR_DTR(0);
-			instructions[1] = AMTAR2(0, nds32_reg_sr_index(num));
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		} else {
-			instructions[0] = MFSR_DTR(0);
-			instructions[1] = AMTAR(0, nds32_reg_sr_index(num));
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		}
-	} else if (nds32_reg_type(num) == NDS32_REG_TYPE_FPU) { /* fpu registers */
-		if (num == FPCSR) {
-			instructions[0] = MFSR_DTR(0);
-			instructions[1] = FMTCSR;
-			instructions[2] = DSB;
-			instructions[3] = BEQ_MINUS_12;
-		} else if (num == FPCFG) {
-			/* FPCFG is readonly */
-		} else {
-			if (num >= FS0 && num <= FS31) { /* single precision */
-				instructions[0] = MFSR_DTR(0);
-				instructions[1] = FMTSR(0, nds32_reg_sr_index(num));
-				instructions[2] = DSB;
-				instructions[3] = BEQ_MINUS_12;
-			} else if (num >= FD0 && num <= FD31) { /* double precision */
-				instructions[0] = MFSR_DTR(0);
-				instructions[1] = FMTDR(0, nds32_reg_sr_index(num));
-				instructions[2] = DSB;
-				instructions[3] = BEQ_MINUS_12;
-			}
-		}
-	} else {
-		instructions[0] = MFSR_DTR(0);
-		instructions[1] = MTSR(0, nds32_reg_sr_index(num));
-		instructions[2] = DSB;
-		instructions[3] = BEQ_MINUS_12;
+/* While halted, R0/R1 and DR41-DR43 live in host-side backups. */
+static uint32_t *nds32_edm_backup_reg(uint32_t coreid, uint32_t num, bool write)
+{
+	struct aice_nds32_info *info = &core_info[coreid];
+	if (num == R0)
+		return &info->r0_backup;
+	if (num == R1)
+		return &info->r1_backup;
+	if (num == DR41 && !write)
+		return &info->edmsw_backup;
+	if (num == DR42)
+		return &info->edm_ctl_backup;
+	if (num == DR43 && info->target_dtr_valid)
+		return &info->target_dtr_backup;
+	return NULL;
+}
+
+static int nds32_edm_access_regs(uint32_t coreid, const uint32_t *nums,
+		uint32_t *values, unsigned int count, bool write)
+{
+	if (!nums || !values || !count)
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+
+	uint32_t *target_nums = malloc(count * sizeof(*target_nums));
+	uint32_t *target_values = malloc(count * sizeof(*target_values));
+	unsigned int *indices = malloc(count * sizeof(*indices));
+	if (!target_nums || !target_values || !indices) {
+		free(target_nums);
+		free(target_values);
+		free(indices);
+		LOG_ERROR("Unable to allocate NDS32 register batch");
+		return ERROR_FAIL;
 	}
 
-	return aice_execute_dim(coreid, instructions, 4);
+	unsigned int target_count = 0;
+	for (unsigned int i = 0; i < count; i++) {
+		uint32_t *backup = nds32_edm_backup_reg(coreid, nums[i], write);
+		if (backup) {
+			if (write)
+				*backup = values[i];
+			else
+				values[i] = *backup;
+			continue;
+		}
+		if (write && !nds32_edm_write_reg_instructions(nums[i], (uint32_t[4]){0}))
+			continue;
+		target_nums[target_count] = nums[i];
+		target_values[target_count] = write ? values[i] : 0;
+		indices[target_count++] = i;
+	}
+
+	int result = ERROR_OK;
+	if (target_count)
+		result = nds32_edm_access_regs_edmx(coreid, target_nums, target_values,
+			target_count, write);
+	if (result == ERROR_OK && !write) {
+		for (unsigned int i = 0; i < target_count; i++)
+			values[indices[i]] = target_values[i];
+	}
+	free(target_nums);
+	free(target_values);
+	free(indices);
+	return result;
+}
+
+static int nds32_edm_read_regs(uint32_t coreid, const uint32_t *nums,
+		uint32_t *values, unsigned int count)
+{
+	return nds32_edm_access_regs(coreid, nums, values, count, false);
+}
+
+static int nds32_edm_write_regs(uint32_t coreid, const uint32_t *nums,
+		const uint32_t *values, unsigned int count)
+{
+	return nds32_edm_access_regs(coreid, nums, (uint32_t *)values, count, true);
+}
+
+static int nds32_edm_read_reg(uint32_t coreid, uint32_t num, uint32_t *val)
+{
+	LOG_DEBUG("nds32_edm_read_reg");
+
+	uint32_t *backup = nds32_edm_backup_reg(coreid, num, false);
+	if (backup) {
+		*val = *backup;
+		return ERROR_OK;
+	}
+	return aice_read_reg(coreid, num, val);
 }
 
 static int nds32_edm_write_reg(uint32_t coreid, uint32_t num, uint32_t val)
 {
 	LOG_DEBUG("nds32_edm_write_reg");
 
-	if (num == R0)
-		core_info[coreid].r0_backup = val;
-	else if (num == R1)
-		core_info[coreid].r1_backup = val;
-	else if (num == DR42)
-		/* As target is halted, OpenOCD will backup DR41/DR42/DR43.
-		 * As user wants to read these registers, OpenOCD should return
-		 * the backup values, instead of reading the real values.
-		 * As user wants to write these registers, OpenOCD should write
-		 * to the backup values, instead of writing to real registers. */
-		core_info[coreid].edm_ctl_backup = val;
-	else if ((core_info[coreid].target_dtr_valid == true) && (num == DR43))
-		core_info[coreid].target_dtr_backup = val;
-	else
-		return aice_write_reg(coreid, num, val);
-
-	return ERROR_OK;
+	uint32_t *backup = nds32_edm_backup_reg(coreid, num, true);
+	if (backup) {
+		*backup = val;
+		return ERROR_OK;
+	}
+	return aice_write_reg(coreid, num, val);
 }
 
 static int nds32_edm_read_reg_64(uint32_t coreid, uint32_t num, uint64_t *val)
@@ -404,22 +671,28 @@ static bool is_v2_edm(uint32_t coreid)
 		return false;
 }
 
-static int aice_init_edm_registers(uint32_t coreid, bool clear_dex_use_psw)
+static uint32_t nds32_edm_host_edm_ctl(uint32_t edm_ctl_backup,
+		bool clear_dex_use_psw)
 {
 	/* enable DEH_SEL & MAX_STOP & V3_EDM_MODE & DBGI_MASK */
-	uint32_t host_edm_ctl = core_info[coreid].edm_ctl_backup | 0xA000004F;
+	uint32_t host_edm_ctl = edm_ctl_backup | 0xA000004F;
 	if (clear_dex_use_psw)
 		/* After entering debug mode, OpenOCD may set
 		 * DEX_USE_PSW accidentally through backup value
 		 * of target EDM_CTL.
 		 * So, clear DEX_USE_PSW by force. */
 		host_edm_ctl &= ~(0x40000000);
+	return host_edm_ctl;
+}
+
+static int aice_init_edm_registers(uint32_t coreid, bool clear_dex_use_psw)
+{
+	uint32_t host_edm_ctl = nds32_edm_host_edm_ctl(
+		core_info[coreid].edm_ctl_backup, clear_dex_use_psw);
 
 	LOG_DEBUG("aice_init_edm_registers - EDM_CTL: 0x%08" PRIx32, host_edm_ctl);
 
-	int result = aice_write_edmsr(coreid, NDS_EDM_SR_EDM_CTL, host_edm_ctl);
-
-	return result;
+	return aice_write_edmsr(coreid, NDS_EDM_SR_EDM_CTL, host_edm_ctl);
 }
 
 static int aice_backup_edm_registers(uint32_t coreid)
@@ -550,13 +823,111 @@ static int nds32_edm_halt(uint32_t coreid)
 
 	/* backup r0 & r1 */
 	CHECK_RETVAL(aice_backup_tmp_registers(coreid));
+	if (core_info[coreid].step_pending) {
+		CHECK_RETVAL(nds32_edm_set_single_step(coreid, false));
+		core_info[coreid].step_pending = false;
+	}
 	core_info[coreid].core_state = AICE_TARGET_HALTED;
 
 	return ERROR_OK;
 }
 
-static int nds32_edm_run(uint32_t coreid)
+static uint32_t nds32_edm_step_reg(uint32_t coreid)
 {
+	return is_v2_edm(coreid) ? IR1 : IR0;
+}
+
+/* Sets (or clears) PSW.HSS on the target without a host round trip;
+ * clobbers R0, which must be restored by a later DIM. */
+static void nds32_edm_seq_single_step(uint32_t coreid, struct nds32_edm_seq *seq,
+		bool enable)
+{
+	uint32_t sr = nds32_reg_sr_index(nds32_edm_step_reg(coreid));
+	if (enable) {
+		/* The DSB of the following R0 restore DIM serializes the MTSR. */
+		const uint32_t set[4] = {
+			MFSR(R0, sr), ORI(R0, R0, BIT(11)), MTSR(R0, sr), BEQ_MINUS_12
+		};
+		nds32_edm_seq_exec(seq, 0, set, 0, NULL);
+		return;
+	}
+	const uint32_t modify[4] = {
+		MFSR(R0, sr), ORI(R0, R0, BIT(11)), XORI(R0, R0, BIT(11)), BEQ_MINUS_12
+	};
+	const uint32_t store[4] = {MTSR(R0, sr), DSB, NOP, BEQ_MINUS_12};
+	nds32_edm_seq_exec(seq, 0, modify, 0, NULL);
+	nds32_edm_seq_exec(seq, 0, store, 0, NULL);
+}
+
+static int nds32_edm_set_single_step(uint32_t coreid, bool enable)
+{
+	uint32_t reg = nds32_edm_step_reg(coreid);
+	uint32_t psw;
+	CHECK_RETVAL(aice_read_reg(coreid, reg, &psw));
+	return aice_write_reg(coreid, reg, enable ? psw | BIT(11) : psw & ~BIT(11));
+}
+
+/* The whole resume sequence as one EDMX batch, in the legacy order. */
+static int nds32_edm_run_edmx(uint32_t coreid, bool step)
+{
+	struct aice_nds32_info *info = &core_info[coreid];
+	if (info->target_dtr_valid || info->host_dtr_valid)
+		return ERROR_NOT_IMPLEMENTED;
+
+	struct nds32_edm_seq seq;
+	nds32_edm_seq_init(coreid, &seq);
+	nds32_edm_seq_check_misc(&seq, NDS_EDM_MISC_DBGER, NDS_DBGER_DEX, NDS_DBGER_DEX);
+	/* EDM 3.11+ can retain a pending DBGI after a host-requested halt. */
+	if (info->edm_version >= 0x1011)
+		nds32_edm_seq_write(&seq, 0x02, NDS_EDM_MISC_EDM_CMDR, 3);
+	if (step)
+		nds32_edm_seq_single_step(coreid, &seq, true);
+	uint32_t instructions[4];
+	nds32_edm_write_reg_instructions(R0, instructions);
+	nds32_edm_seq_exec(&seq, 1, instructions, info->r0_backup, NULL);
+	nds32_edm_write_reg_instructions(R1, instructions);
+	nds32_edm_seq_exec(&seq, 1, instructions, info->r1_backup, NULL);
+	/* DEX must stay set until no further DIMs are issued. */
+	nds32_edm_seq_write(&seq, 0x02, NDS_EDM_MISC_DBGER, NDS_DBGER_CLEAR_ALL);
+	/* Restore EDM_CTL (keeping DEH_SEL) before leaving debug state. */
+	nds32_edm_seq_write(&seq, 0x04, NDS_EDM_SR_EDM_CTL,
+		info->edm_ctl_backup | 0x80000000);
+	const uint32_t iret[4] = {NOP, NOP, NOP, IRET};
+	nds32_edm_seq_exec(&seq, 0, iret, 0, NULL);
+
+	LOG_DEBUG("nds32_edm_run: EDMX%s", step ? " step" : "");
+	unsigned int failed;
+	int result = nds32_edm_seq_execute(coreid, &seq, &failed);
+	if (result == ERROR_NOT_IMPLEMENTED)
+		return result;
+	if (result == ERROR_OK) {
+		info->core_state = AICE_TARGET_RUNNING;
+		return ERROR_OK;
+	}
+
+	const struct nds32_edm_request *request = &seq.requests[failed];
+	bool at_iret = failed == seq.count - 1 &&
+		request->completed_operations == request->operation_count - 1;
+	info->core_state = at_iret ? AICE_TARGET_UNKNOWN : AICE_TARGET_HALTED;
+	if (result != ERROR_TARGET_FAILURE)
+		return result;
+	if (!failed && !request->completed_operations &&
+			!(request->condition & NDS_DBGER_DEX)) {
+		LOG_WARNING("<-- TARGET WARNING! The debug target exited "
+				"the debug mode unexpectedly. -->");
+		return ERROR_FAIL;
+	}
+	return nds32_edm_handle_edmx_stop(coreid, request->condition);
+}
+
+static int nds32_edm_resume(uint32_t coreid, bool step)
+{
+	int edmx_result = nds32_edm_run_edmx(coreid, step);
+	if (edmx_result != ERROR_NOT_IMPLEMENTED) {
+		core_info[coreid].step_pending = step && edmx_result == ERROR_OK;
+		return edmx_result;
+	}
+
 	LOG_DEBUG("nds32_edm_run");
 
 	uint32_t dbger_value;
@@ -569,6 +940,9 @@ static int nds32_edm_run(uint32_t coreid)
 				"the debug mode unexpectedly. -->");
 		return ERROR_FAIL;
 	}
+
+	if (step)
+		CHECK_RETVAL(nds32_edm_set_single_step(coreid, true));
 
 	/* EDM 3.11+ can retain a pending DBGI after a host-requested halt. */
 	if (core_info[coreid].edm_version >= 0x1011)
@@ -602,8 +976,14 @@ static int nds32_edm_run(uint32_t coreid)
 	int result = aice_execute_dim(coreid, instructions, 4);
 	if (result == ERROR_OK)
 		core_info[coreid].core_state = AICE_TARGET_RUNNING;
+	core_info[coreid].step_pending = step && result == ERROR_OK;
 
 	return result;
+}
+
+static int nds32_edm_run(uint32_t coreid)
+{
+	return nds32_edm_resume(coreid, false);
 }
 
 static int nds32_edm_read_mem_b_bus(uint32_t coreid, uint32_t address, uint32_t *data)
@@ -685,6 +1065,132 @@ static int nds32_edm_set_address_dim(uint32_t coreid, uint32_t address)
 	return aice_execute_dim(coreid, instructions, 4);
 }
 
+static uint32_t nds32_edm_get_unit(uint32_t coreid, const uint8_t *buffer,
+		uint32_t size)
+{
+	bool big = core_info[coreid].data_endian == AICE_BIG_ENDIAN;
+	switch (size) {
+		case 1:
+			return *buffer;
+		case 2:
+			return big ? be_to_h_u16(buffer) : le_to_h_u16(buffer);
+		default:
+			return big ? be_to_h_u32(buffer) : le_to_h_u32(buffer);
+	}
+}
+
+static void nds32_edm_set_unit(uint32_t coreid, uint8_t *buffer, uint32_t size,
+		uint32_t value)
+{
+	bool big = core_info[coreid].data_endian == AICE_BIG_ENDIAN;
+	switch (size) {
+		case 1:
+			*buffer = value;
+			break;
+		case 2:
+			if (big)
+				h_u16_to_be(buffer, value);
+			else
+				h_u16_to_le(buffer, value);
+			break;
+		default:
+			if (big)
+				h_u32_to_be(buffer, value);
+			else
+				h_u32_to_le(buffer, value);
+			break;
+	}
+}
+
+/* CPU-mode transfer of aligned 1-, 2- or 4-byte units; each unit keeps its
+ * access width on the target bus. */
+static int nds32_edm_cpu_units_edmx(uint32_t coreid, uint32_t address,
+		uint32_t size, uint32_t count, uint8_t *read_buffer,
+		const uint8_t *write_buffer)
+{
+	bool write = write_buffer != NULL;
+	uint32_t completed = 0;
+	bool set_address = true;
+	while (completed < count) {
+		uint32_t remaining = count - completed;
+		uint8_t repeat = MIN(remaining, write ? (set_address ? 3 : 8) : 13);
+		uint8_t operations[63], output[52];
+		unsigned int offset = 0;
+		uint8_t operation_count = 0;
+		if (set_address) {
+			uint32_t address_instructions[4] = {
+				SETHI(R0, address >> 12),
+				ORI(R0, R0, address & 0x00000FFF),
+				NOP,
+				BEQ_MINUS_12
+			};
+			nds32_edm_edmx_append_exec(operations, &offset, 0, 1,
+				address_instructions, NULL);
+			operation_count++;
+		}
+
+		uint32_t load = size == 1 ? LBI_BI(R1, R0) :
+			size == 2 ? LHI_BI(R1, R0) : LWI_BI(R1, R0);
+		uint32_t store = size == 1 ? SBI_BI(R1, R0) :
+			size == 2 ? SHI_BI(R1, R0) : SWI_BI(R1, R0);
+		uint32_t access_instructions[4] = {
+			write ? MFSR_DTR(R1) : load,
+			write ? store : MTSR_DTR(R1),
+			DSB,
+			BEQ_MINUS_12
+		};
+		uint32_t write_words[13];
+		if (write) {
+			for (uint8_t i = 0; i < repeat; i++)
+				write_words[i] = nds32_edm_get_unit(coreid,
+					write_buffer + size * (completed + i), size);
+		}
+		nds32_edm_edmx_append_exec(operations, &offset, write ? 1 : 2,
+			repeat, access_instructions, write ? write_words : NULL);
+		operation_count++;
+
+		uint8_t output_size, completed_operations, completed_iterations;
+		uint8_t failed_phase, final_ir;
+		uint32_t condition;
+		int result = nds32_edm_edmx_execute(coreid, operations, offset,
+			operation_count, write ? NULL : output,
+			write ? 0 : 4 * repeat, &output_size, &completed_operations,
+			&completed_iterations, &failed_phase, &final_ir, &condition);
+		if (result == ERROR_NOT_IMPLEMENTED)
+			return completed ? ERROR_JTAG_DEVICE_ERROR : ERROR_NOT_IMPLEMENTED;
+
+		uint32_t transferred;
+		if (write) {
+			if (completed_operations >= operation_count)
+				transferred = repeat;
+			else
+				transferred = completed_iterations;
+		} else {
+			if ((output_size & 3) || output_size > 4 * repeat) {
+				LOG_ERROR("Invalid EDMX CPU-memory read prefix");
+				return ERROR_FAIL;
+			}
+			transferred = output_size / 4;
+			for (uint32_t i = 0; i < transferred; i++)
+				nds32_edm_set_unit(coreid, read_buffer + size * (completed + i),
+					size, le_to_h_u32(output + 4 * i));
+		}
+		if (transferred > repeat) {
+			LOG_ERROR("Invalid EDMX CPU-memory transfer prefix");
+			return ERROR_FAIL;
+		}
+		completed += transferred;
+		if (result != ERROR_OK)
+			return result;
+		if (transferred != repeat) {
+			LOG_ERROR("EDMX completed fewer CPU-memory units than requested");
+			return ERROR_JTAG_DEVICE_ERROR;
+		}
+		set_address = false;
+	}
+	return ERROR_OK;
+}
+
 static int validate_memory_access(uint32_t addr, uint32_t size, uint32_t count)
 {
 	if ((size != 1 && size != 2 && size != 4) || !count ||
@@ -708,6 +1214,17 @@ static int nds32_edm_read_memory_unit(uint32_t coreid, uint32_t addr, uint32_t s
 			addr, size, count);
 
 	CHECK_RETVAL(validate_memory_access(addr, size, count));
+	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_CPU) {
+		int retval = nds32_edm_cpu_units_edmx(coreid, addr, size, count, buffer, NULL);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
+	}
+	if (size == 4 && core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
+		int retval = nds32_jtag_read_memory(coreid, addr, count, buffer,
+			core_info[coreid].data_endian);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
+	}
 	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_CPU)
 		CHECK_RETVAL(nds32_edm_set_address_dim(coreid, addr));
 
@@ -833,6 +1350,17 @@ static int nds32_edm_write_memory_unit(uint32_t coreid, uint32_t addr, uint32_t 
 			addr, size, count);
 
 	CHECK_RETVAL(validate_memory_access(addr, size, count));
+	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_CPU) {
+		int retval = nds32_edm_cpu_units_edmx(coreid, addr, size, count, NULL, buffer);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
+	}
+	if (size == 4 && core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
+		int retval = nds32_jtag_write_memory(coreid, addr, count, buffer,
+			core_info[coreid].data_endian);
+		if (retval != ERROR_NOT_IMPLEMENTED)
+			return retval;
+	}
 	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_CPU)
 		CHECK_RETVAL(nds32_edm_set_address_dim(coreid, addr));
 
@@ -1345,10 +1873,84 @@ static int aice_check_dbger(uint32_t coreid, uint32_t expect_status)
 	return ERROR_TARGET_TIMEOUT;
 }
 
+/* Debug-entry bookkeeping from already-read EDM_CTL and EDMSW values, in one
+ * EDMX batch: program EDM_CTL, back up the target DTR, R0 and R1, and clear
+ * a pending single step. A valid host DTR uses the generic path. */
+static int nds32_edm_enter_halted_edmx(uint32_t coreid, uint32_t edm_ctl,
+		uint32_t edmsw)
+{
+	struct aice_nds32_info *info = &core_info[coreid];
+	if (edmsw & NDS_EDMSW_RDV)
+		return ERROR_NOT_IMPLEMENTED;
+
+	struct nds32_edm_seq seq;
+	struct nds32_edm_seq_ref dtr_ref, r0_ref, r1_ref;
+	nds32_edm_seq_init(coreid, &seq);
+	nds32_edm_seq_write(&seq, 0x04, NDS_EDM_SR_EDM_CTL,
+		nds32_edm_host_edm_ctl(edm_ctl, true));
+	bool target_dtr_valid = edmsw & NDS_EDMSW_WDV;
+	if (target_dtr_valid) {
+		uint8_t *operation = nds32_edm_seq_op(&seq, 1, 4, &dtr_ref);
+		operation[0] = 0x05;
+	}
+	uint32_t instructions[4];
+	nds32_edm_read_reg_instructions(R0, instructions);
+	nds32_edm_seq_exec(&seq, 2, instructions, 0, &r0_ref);
+	nds32_edm_read_reg_instructions(R1, instructions);
+	nds32_edm_seq_exec(&seq, 2, instructions, 0, &r1_ref);
+	if (info->step_pending)
+		nds32_edm_seq_single_step(coreid, &seq, false);
+
+	LOG_DEBUG("debug entry: EDMX, EDM_CTL 0x%08" PRIx32 ", EDMSW 0x%08" PRIx32,
+		edm_ctl, edmsw);
+	unsigned int failed;
+	int result = nds32_edm_seq_execute(coreid, &seq, &failed);
+	if (result == ERROR_NOT_IMPLEMENTED)
+		return result;
+	info->edm_ctl_backup = edm_ctl;
+	if (result == ERROR_TARGET_FAILURE)
+		return nds32_edm_handle_edmx_stop(coreid, seq.requests[failed].condition);
+	if (result != ERROR_OK)
+		return result;
+	info->edmsw_backup = edmsw;
+	info->target_dtr_valid = target_dtr_valid;
+	if (target_dtr_valid)
+		info->target_dtr_backup = nds32_edm_seq_value(&seq, &dtr_ref);
+	info->host_dtr_valid = false;
+	info->r0_backup = nds32_edm_seq_value(&seq, &r0_ref);
+	info->r1_backup = nds32_edm_seq_value(&seq, &r1_ref);
+	info->step_pending = false;
+	LOG_DEBUG("r0: 0x%08" PRIx32 ", r1: 0x%08" PRIx32, info->r0_backup,
+		info->r1_backup);
+	return ERROR_OK;
+}
+
 static int nds32_edm_state(uint32_t coreid, enum aice_target_state_s *state)
 {
-	uint32_t status;
-	CHECK_RETVAL(aice_read_misc(coreid, NDS_EDM_MISC_DBGER, &status));
+	uint32_t status, edm_ctl = 0, edmsw = 0;
+	bool prefetched = false;
+	if (core_info[coreid].core_state != AICE_TARGET_HALTED) {
+		/* Read the debug-entry state along with DBGER; the values are only
+		 * used if DBGER, read first, already shows the core halted. */
+		struct nds32_edm_seq seq;
+		struct nds32_edm_seq_ref refs[3];
+		nds32_edm_seq_init(coreid, &seq);
+		nds32_edm_seq_read(&seq, 0x01, NDS_EDM_MISC_DBGER, &refs[0]);
+		nds32_edm_seq_read(&seq, 0x03, NDS_EDM_SR_EDM_CTL, &refs[1]);
+		nds32_edm_seq_read(&seq, 0x03, NDS_EDM_SR_EDMSW, &refs[2]);
+		unsigned int failed;
+		int result = nds32_edm_seq_execute(coreid, &seq, &failed);
+		if (result == ERROR_OK) {
+			status = nds32_edm_seq_value(&seq, &refs[0]);
+			edm_ctl = nds32_edm_seq_value(&seq, &refs[1]);
+			edmsw = nds32_edm_seq_value(&seq, &refs[2]);
+			prefetched = true;
+		} else if (result != ERROR_NOT_IMPLEMENTED) {
+			return result;
+		}
+	}
+	if (!prefetched)
+		CHECK_RETVAL(aice_read_misc(coreid, NDS_EDM_MISC_DBGER, &status));
 	CHECK_RETVAL(check_privilege(coreid, status));
 	if (status & NDS_DBGER_CRST) {
 		CHECK_RETVAL(aice_write_misc(coreid, NDS_EDM_MISC_DBGER, NDS_DBGER_CRST));
@@ -1358,9 +1960,20 @@ static int nds32_edm_state(uint32_t coreid, enum aice_target_state_s *state)
 	}
 	if (status & NDS_DBGER_DEX) {
 		if (core_info[coreid].core_state != AICE_TARGET_HALTED) {
-			CHECK_RETVAL(aice_backup_edm_registers(coreid));
-			CHECK_RETVAL(aice_init_edm_registers(coreid, true));
-			CHECK_RETVAL(aice_backup_tmp_registers(coreid));
+			int result = prefetched ?
+				nds32_edm_enter_halted_edmx(coreid, edm_ctl, edmsw) :
+				ERROR_NOT_IMPLEMENTED;
+			if (result == ERROR_NOT_IMPLEMENTED) {
+				CHECK_RETVAL(aice_backup_edm_registers(coreid));
+				CHECK_RETVAL(aice_init_edm_registers(coreid, true));
+				CHECK_RETVAL(aice_backup_tmp_registers(coreid));
+				if (core_info[coreid].step_pending) {
+					CHECK_RETVAL(nds32_edm_set_single_step(coreid, false));
+					core_info[coreid].step_pending = false;
+				}
+			} else if (result != ERROR_OK) {
+				return result;
+			}
 		}
 		core_info[coreid].core_state = AICE_TARGET_HALTED;
 	} else {
@@ -1372,19 +1985,13 @@ static int nds32_edm_state(uint32_t coreid, enum aice_target_state_s *state)
 
 static int nds32_edm_step(uint32_t coreid)
 {
-	uint32_t reg = is_v2_edm(coreid) ? IR1 : IR0;
-	uint32_t psw;
-	CHECK_RETVAL(aice_read_reg(coreid, reg, &psw));
-	CHECK_RETVAL(aice_write_reg(coreid, reg, psw | BIT(11)));
-	CHECK_RETVAL(nds32_edm_run(coreid));
+	CHECK_RETVAL(nds32_edm_resume(coreid, true));
 	int64_t start = timeval_ms();
 	enum aice_target_state_s state;
 	do {
 		CHECK_RETVAL(nds32_edm_state(coreid, &state));
-		if (state == AICE_TARGET_HALTED) {
-			CHECK_RETVAL(aice_read_reg(coreid, reg, &psw));
-			return aice_write_reg(coreid, reg, psw & ~BIT(11));
-		}
+		if (state == AICE_TARGET_HALTED)
+			return ERROR_OK;
 		keep_alive();
 	} while (timeval_ms() - start < 5000);
 	LOG_ERROR("NDS32 single-step timed out");
@@ -1398,13 +2005,6 @@ static int nds32_edm_read_bulk(uint32_t coreid, uint32_t address,
 		LOG_ERROR("NDS32 bulk memory transfers require a multiple of four bytes");
 		return ERROR_COMMAND_ARGUMENT_INVALID;
 	}
-	CHECK_RETVAL(validate_memory_access(address, 4, length / 4));
-	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
-		int retval = nds32_jtag_read_memory(coreid, address, length / 4,
-			buffer, core_info[coreid].data_endian);
-		if (retval != ERROR_NOT_IMPLEMENTED)
-			return retval;
-	}
 	return nds32_edm_read_memory_unit(coreid, address, 4, length / 4, buffer);
 }
 
@@ -1414,13 +2014,6 @@ static int nds32_edm_write_bulk(uint32_t coreid, uint32_t address,
 	if (length & 3) {
 		LOG_ERROR("NDS32 bulk memory transfers require a multiple of four bytes");
 		return ERROR_COMMAND_ARGUMENT_INVALID;
-	}
-	CHECK_RETVAL(validate_memory_access(address, 4, length / 4));
-	if (core_info[coreid].access_channel == NDS_MEMORY_ACC_BUS) {
-		int retval = nds32_jtag_write_memory(coreid, address, length / 4,
-			buffer, core_info[coreid].data_endian);
-		if (retval != ERROR_NOT_IMPLEMENTED)
-			return retval;
 	}
 	return nds32_edm_write_memory_unit(coreid, address, 4, length / 4, buffer);
 }
@@ -1467,6 +2060,8 @@ static struct aice_port_api_s nds32_edm_api = {
 	.halt = nds32_edm_halt,
 	.step = nds32_edm_step,
 	.read_reg = nds32_edm_read_reg,
+	.read_regs = nds32_edm_read_regs,
+	.write_regs = nds32_edm_write_regs,
 	.write_reg = nds32_edm_write_reg,
 	.read_reg_64 = nds32_edm_read_reg_64,
 	.write_reg_64 = nds32_edm_write_reg_64,

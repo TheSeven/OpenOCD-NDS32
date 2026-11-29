@@ -8,6 +8,7 @@
 #ifndef OPENOCD_TARGET_NDS32_AICE_H
 #define OPENOCD_TARGET_NDS32_AICE_H
 
+#include <helper/log.h>
 #include "nds32_port.h"
 
 int aice_read_reg_64(struct aice_port_s *aice, uint32_t num, uint64_t *val);
@@ -68,6 +69,22 @@ static inline int aice_read_register(struct aice_port_s *aice, uint32_t num,
 		uint32_t *val)
 {
 	return aice->port->api->read_reg(aice->coreid, num, val);
+}
+
+static inline int aice_read_registers(struct aice_port_s *aice,
+		const uint32_t *nums, uint32_t *values, unsigned int count)
+{
+	if (!aice->port->api->read_regs)
+		return ERROR_NOT_IMPLEMENTED;
+	return aice->port->api->read_regs(aice->coreid, nums, values, count);
+}
+
+static inline int aice_write_registers(struct aice_port_s *aice,
+		const uint32_t *nums, const uint32_t *values, unsigned int count)
+{
+	if (!aice->port->api->write_regs)
+		return ERROR_NOT_IMPLEMENTED;
+	return aice->port->api->write_regs(aice->coreid, nums, values, count);
 }
 
 static inline int aice_write_register(struct aice_port_s *aice, uint32_t num,

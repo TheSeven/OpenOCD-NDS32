@@ -16,6 +16,7 @@
 #define MFSR_DTR(a)				(0x64000002 | (((0x03 << 7) | (0x08 << 3) | (0x00 << 0)) << 10) | (((a) & 0x1F) << 20))
 #define SETHI(a, b)				(0x46000000 | ((a) << 20) | (b))
 #define ORI(a, b, c)			(0x58000000 | ((a) << 20) | ((b) << 15) | (c))
+#define XORI(a, b, c)			(0x56000000 | ((a) << 20) | ((b) << 15) | (c))
 #define LWI_BI(a, b)			(0x0C000001 | (a << 20) | (b << 15))
 #define LHI_BI(a, b)			(0x0A000001 | (a << 20) | (b << 15))
 #define LBI_BI(a, b)			(0x08000001 | (a << 20) | (b << 15))

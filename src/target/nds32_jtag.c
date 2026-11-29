@@ -71,6 +71,40 @@ int nds32_jtag_write_memory(uint32_t coreid, uint32_t address,
 	return nds32_jtag_transfer_memory(coreid, address, count, NULL, buffer, endian);
 }
 
+int nds32_jtag_edmx_execute(uint32_t coreid,
+		const uint8_t *operations, uint8_t operations_size, uint8_t operation_count,
+		uint32_t stop_mask, uint8_t *output, uint8_t output_capacity,
+		uint8_t *output_size, uint8_t *completed_operations,
+		uint8_t *completed_iterations, uint8_t *failed_phase,
+		uint8_t *final_ir, uint32_t *condition)
+{
+	if (coreid >= core_count || !cores[coreid]) {
+		LOG_ERROR("Invalid NDS32 core index %u", coreid);
+		return ERROR_FAIL;
+	}
+	struct jtag_interface *jtag = adapter_driver ? adapter_driver->jtag_ops : NULL;
+	if (!jtag || !jtag->nds32_edm_execute)
+		return ERROR_NOT_IMPLEMENTED;
+	return jtag->nds32_edm_execute(cores[coreid]->tap, operations,
+		operations_size, operation_count, stop_mask, output, output_capacity,
+		output_size, completed_operations, completed_iterations, failed_phase,
+		final_ir, condition);
+}
+
+int nds32_jtag_edmx_execute_batch(uint32_t coreid,
+		struct nds32_edm_request *requests, unsigned int request_count)
+{
+	if (coreid >= core_count || !cores[coreid]) {
+		LOG_ERROR("Invalid NDS32 core index %u", coreid);
+		return ERROR_FAIL;
+	}
+	struct jtag_interface *jtag = adapter_driver ? adapter_driver->jtag_ops : NULL;
+	if (!jtag || !jtag->nds32_edm_execute_batch)
+		return ERROR_NOT_IMPLEMENTED;
+	return jtag->nds32_edm_execute_batch(cores[coreid]->tap,
+		requests, request_count);
+}
+
 enum nds32_jtag_instruction {
 	NDS_JTAG_DIM = 1,
 	NDS_JTAG_SR = 2,
@@ -159,36 +193,85 @@ static int edm_transfer(uint32_t coreid, uint8_t instruction, unsigned int heade
 	return ERROR_OK;
 }
 
+/* One EDMX operation costs one adapter round trip instead of one per scan
+ * phase. Returns ERROR_NOT_IMPLEMENTED without side effects if EDMX is
+ * unavailable. */
+static int edmx_single(uint32_t coreid, uint8_t opcode, uint8_t reg,
+		bool has_reg, const uint32_t *write_value, uint32_t *read_value)
+{
+	uint8_t operation[6], output[4];
+	unsigned int size = 0;
+	operation[size++] = opcode;
+	if (has_reg)
+		operation[size++] = reg;
+	if (write_value) {
+		h_u32_to_le(operation + size, *write_value);
+		size += 4;
+	}
+	uint8_t output_size, completed, iterations, phase, ir;
+	uint32_t condition;
+	int retval = nds32_jtag_edmx_execute(coreid, operation, size, 1, 0,
+		read_value ? output : NULL, read_value ? sizeof(output) : 0,
+		&output_size, &completed, &iterations, &phase, &ir, &condition);
+	if (retval != ERROR_OK)
+		return retval;
+	if (completed != 1 || output_size != (read_value ? 4 : 0)) {
+		LOG_ERROR("Invalid EDMX register access result");
+		return ERROR_FAIL;
+	}
+	if (read_value)
+		*read_value = le_to_h_u32(output);
+	return ERROR_OK;
+}
+
 int aice_read_misc(uint32_t coreid, uint32_t address, uint32_t *value)
 {
 	*value = 0;
+	int retval = edmx_single(coreid, 0x01, address & 15, true, NULL, value);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_MISC, 6, address & 15, value);
 }
 
 int aice_write_misc(uint32_t coreid, uint32_t address, uint32_t value)
 {
+	int retval = edmx_single(coreid, 0x02, address & 15, true, &value, NULL);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_MISC, 6, (address & 15) | BIT(4), &value);
 }
 
 int aice_read_edmsr(uint32_t coreid, uint32_t address, uint32_t *value)
 {
 	*value = 0;
+	int retval = edmx_single(coreid, 0x03, address & 127, true, NULL, value);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_SR, 9, address & 127, value);
 }
 
 int aice_write_edmsr(uint32_t coreid, uint32_t address, uint32_t value)
 {
+	int retval = edmx_single(coreid, 0x04, address & 127, true, &value, NULL);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_SR, 9, (address & 127) | BIT(7), &value);
 }
 
 int aice_read_dtr(uint32_t coreid, uint32_t *value)
 {
 	*value = 0;
+	int retval = edmx_single(coreid, 0x05, 0, false, NULL, value);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_DTR, 2, 0, value);
 }
 
 int aice_write_dtr(uint32_t coreid, uint32_t value)
 {
+	int retval = edmx_single(coreid, 0x06, 0, false, &value, NULL);
+	if (retval != ERROR_NOT_IMPLEMENTED)
+		return retval;
 	return edm_transfer(coreid, NDS_JTAG_DTR, 2, 1, &value);
 }
 

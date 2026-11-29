@@ -136,7 +136,14 @@ struct aice_port_api_s {
 	/** */
 	int (*read_reg)(uint32_t coreid, uint32_t num, uint32_t *val);
 	/** */
+	int (*read_regs)(uint32_t coreid, const uint32_t *nums, uint32_t *values,
+			unsigned int count);
+	/** */
 	int (*write_reg)(uint32_t coreid, uint32_t num, uint32_t val);
+	/** Writes registers in order; ERROR_NOT_IMPLEMENTED before any write
+	 * if unsupported. */
+	int (*write_regs)(uint32_t coreid, const uint32_t *nums,
+			const uint32_t *values, unsigned int count);
 	/** */
 	int (*read_reg_64)(uint32_t coreid, uint32_t num, uint64_t *val);
 	/** */

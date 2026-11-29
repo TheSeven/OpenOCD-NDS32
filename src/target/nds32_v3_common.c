@@ -30,7 +30,8 @@ static int nds32_v3_get_debug_reason(struct nds32 *nds32, uint32_t *reason)
 {
 	uint32_t edmsw;
 	struct aice_port_s *aice = target_to_aice(nds32->target);
-	aice_read_debug_reg(aice, NDS_EDM_SR_EDMSW, &edmsw);
+	/* EDMSW as captured at debug entry */
+	CHECK_RETVAL(aice_read_register(aice, DR41, &edmsw));
 
 	*reason = (edmsw >> 12) & 0x0F;
 
@@ -58,6 +59,13 @@ static int nds32_v3_debug_entry(struct nds32 *nds32, bool enable_watchpoint)
 
 	/* REVISIT entire cache should already be invalid !!! */
 	register_cache_invalidate(nds32->core_cache);
+
+	/* fetch the registers debug entry and the next resume need in one batch */
+	static const unsigned entry_regs[] = {
+		PC, IR0, IR4, IR6, IR14, MR0, MR8, FUCPR,
+	};
+	if (nds32_prefetch_mapped_regs(nds32, entry_regs, ARRAY_SIZE(entry_regs)) != ERROR_OK)
+		LOG_DEBUG("register prefetch failed, falling back to single reads");
 
 	/* deactivate all hardware breakpoints */
 	CHECK_RETVAL(v3_common_callback->deactivate_hardware_breakpoint(nds32->target));

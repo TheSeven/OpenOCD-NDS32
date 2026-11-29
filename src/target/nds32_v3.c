@@ -200,18 +200,10 @@ static int nds32_v3_check_interrupt_stack(struct nds32 *nds32)
 
 static int nds32_v3_restore_interrupt_stack(struct nds32 *nds32)
 {
-	uint32_t value;
-
-	/* get backup value from cache */
-	/* then set back to make the register dirty */
-	nds32_get_mapped_reg(nds32, IR0, &value);
-	nds32_set_mapped_reg(nds32, IR0, value);
-
-	nds32_get_mapped_reg(nds32, IR4, &value);
-	nds32_set_mapped_reg(nds32, IR4, value);
-
-	nds32_get_mapped_reg(nds32, IR6, &value);
-	nds32_set_mapped_reg(nds32, IR6, value);
+	/* write the cached values back with the rest of the context */
+	CHECK_RETVAL(nds32_touch_mapped_reg(nds32, IR0));
+	CHECK_RETVAL(nds32_touch_mapped_reg(nds32, IR4));
+	CHECK_RETVAL(nds32_touch_mapped_reg(nds32, IR6));
 
 	return ERROR_OK;
 }

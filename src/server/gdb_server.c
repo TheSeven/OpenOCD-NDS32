@@ -4317,6 +4317,10 @@ static void gdb_keep_client_alive(struct connection *connection)
 {
 	struct gdb_connection *gdb_con = connection->priv;
 
+	/* Detach handlers may poll the target after priv is freed. */
+	if (!gdb_con)
+		return;
+
 	switch (gdb_con->output_flag) {
 	case GDB_OUTPUT_NO:
 		/* no need for keep-alive */

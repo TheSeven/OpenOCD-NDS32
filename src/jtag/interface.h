@@ -19,6 +19,8 @@
 #include <target/arm_tpiu_swo.h>
 #include <transport/transport.h>
 
+struct nds32_edm_request;
+
 /* @file
  * The "Cable Helper API" is what the cable drivers can use to help
  * implement their "Cable API".  So a Cable Helper API is a set of
@@ -213,6 +215,14 @@ struct jtag_interface {
 		uint32_t count, uint32_t *words, uint32_t *completed);
 	int (*nds32_write_memory)(struct jtag_tap *tap, uint32_t address,
 		uint32_t count, const uint32_t *words, uint32_t *completed);
+	int (*nds32_edm_execute)(struct jtag_tap *tap,
+		const uint8_t *operations, uint8_t operations_size, uint8_t operation_count,
+		uint32_t stop_mask, uint8_t *output, uint8_t output_capacity,
+		uint8_t *output_size, uint8_t *completed_operations,
+		uint8_t *completed_iterations, uint8_t *failed_phase,
+		uint8_t *final_ir, uint32_t *condition);
+	int (*nds32_edm_execute_batch)(struct jtag_tap *tap,
+		struct nds32_edm_request *requests, unsigned int request_count);
 };
 
 /**

@@ -326,6 +326,9 @@ struct nds32 {
 	/** Flag to indicate fpu-extension is enabled or not */
 	bool fpu_enable;
 
+	/** FPCFG.DP: FPU implements double-precision instructions */
+	bool fpu_dp;
+
 	/* Andes Core has mixed endian model. Instruction is always big-endian.
 	 * Data may be big or little endian. Device registers may have different
 	 * endian from data and instruction. */
@@ -388,6 +391,10 @@ extern int nds32_init_memory_info(struct nds32 *nds32);
 extern int nds32_restore_context(struct target *target);
 extern int nds32_get_mapped_reg(struct nds32 *nds32, unsigned regnum, uint32_t *value);
 extern int nds32_set_mapped_reg(struct nds32 *nds32, unsigned regnum, uint32_t value);
+extern int nds32_touch_mapped_reg(struct nds32 *nds32, unsigned regnum);
+extern int nds32_set_mapped_reg_deferred(struct nds32 *nds32, unsigned regnum, uint32_t value);
+extern int nds32_prefetch_reg_list(struct nds32 *nds32, struct reg **reg_list, int reg_list_size);
+extern int nds32_prefetch_mapped_regs(struct nds32 *nds32, const unsigned *regnums, int count);
 
 extern int nds32_edm_config(struct nds32 *nds32);
 extern int nds32_cache_sync(struct target *target, target_addr_t address, uint32_t length);

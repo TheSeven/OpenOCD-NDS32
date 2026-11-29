@@ -10,6 +10,22 @@
 
 #include "helper/types.h"
 
+struct nds32_edm_request {
+	const uint8_t *operations;
+	uint8_t operations_size;
+	uint8_t operation_count;
+	uint32_t stop_mask;
+	uint8_t *output;
+	uint8_t output_capacity;
+	uint8_t output_size;
+	uint8_t completed_operations;
+	uint8_t completed_iterations;
+	uint8_t failed_phase;
+	uint8_t final_ir;
+	uint32_t condition;
+	int result;
+};
+
 /**
  * @file
  * This is the interface to the Embedded Debug Module for Andes cores.

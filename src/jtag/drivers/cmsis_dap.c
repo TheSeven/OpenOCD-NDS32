@@ -35,6 +35,7 @@
 #include <jtag/commands.h>
 #include <jtag/tcl.h>
 #include <target/cortex_m.h>
+#include <target/nds32_edm.h>
 
 #include "cmsis_dap.h"
 
@@ -94,15 +95,20 @@ static uint8_t asdp_clock_id;
 static uint8_t asdp_jtag_id;
 static uint8_t asdp_tms_id;
 static uint8_t asdp_memory_id;
+static uint8_t asdp_edmx_id;
 static uint16_t asdp_max_read_words;
 static uint16_t asdp_max_write_words;
 static uint16_t asdp_memory_timeout_ms;
+static uint8_t asdp_edmx_max_operations;
+static uint8_t asdp_edmx_max_repeat;
+static uint16_t asdp_edmx_timeout_ms;
 static uint16_t asdp_next_tag;
 static bool asdp_transport_error;
 
 #define CMD_ASDP_INFO           0x9f
 #define ASDP_TYPE_BASE          0x50445341
 #define ASDP_TYPE_MEMORY        0x4d4d4445
+#define ASDP_TYPE_EDMX          0x584d4445
 
 /* CMSIS-DAP General Commands */
 #define CMD_DAP_INFO              0x00
@@ -504,9 +510,14 @@ static int cmsis_dap_asdp_discover(void)
 	bool ids[32] = {0};
 	ids[CMD_ASDP_INFO - 0x80] = true;
 	bool memory_seen = false;
+	bool edmx_seen = false;
 	asdp_max_read_words = 0;
 	asdp_max_write_words = 0;
 	asdp_memory_id = 0;
+	asdp_edmx_id = 0;
+	asdp_edmx_max_operations = 0;
+	asdp_edmx_max_repeat = 0;
+	asdp_edmx_timeout_ms = 0;
 	for (unsigned int index = 0; index <= UINT8_MAX; index++) {
 		memcpy(dap->command, "\x9f" "ASDP", 5);
 		dap->command[5] = index;
@@ -531,7 +542,8 @@ static int cmsis_dap_asdp_discover(void)
 			LOG_ERROR("Duplicate ASDP base descriptor");
 			return ERROR_JTAG_DEVICE_ERROR;
 		}
-		if ((type != ASDP_TYPE_BASE && type != ASDP_TYPE_MEMORY) ||
+		if ((type != ASDP_TYPE_BASE && type != ASDP_TYPE_MEMORY &&
+				type != ASDP_TYPE_EDMX) ||
 				response[8] != 1 || response[9])
 			continue;
 		if (dap->response_size < 20 || response[10]) {
@@ -558,7 +570,7 @@ static int cmsis_dap_asdp_discover(void)
 			asdp_jtag_id = response[17];
 			asdp_tms_id = response[18];
 			asdp_identified = true;
-		} else {
+		} else if (type == ASDP_TYPE_MEMORY) {
 			uint16_t reads = le_to_h_u16(response + 14);
 			uint16_t writes = le_to_h_u16(response + 16);
 			uint16_t timeout = le_to_h_u16(response + 18);
@@ -574,6 +586,22 @@ static int cmsis_dap_asdp_discover(void)
 			asdp_max_read_words = reads;
 			asdp_max_write_words = writes;
 			asdp_memory_timeout_ms = timeout;
+		} else {
+			uint8_t max_operations = response[14];
+			uint8_t max_repeat = response[15];
+			uint16_t timeout = le_to_h_u16(response + 16);
+			if (edmx_seen || response[13] || !max_operations || !max_repeat ||
+					max_repeat > (dap->packet_usable_size - 12) / 4 ||
+					!timeout || timeout > 5000 ||
+					response[18] || response[19]) {
+				LOG_ERROR("Invalid ASDP EDMX descriptor");
+				return ERROR_JTAG_DEVICE_ERROR;
+			}
+			edmx_seen = true;
+			asdp_edmx_id = response[12];
+			asdp_edmx_max_operations = max_operations;
+			asdp_edmx_max_repeat = max_repeat;
+			asdp_edmx_timeout_ms = timeout;
 		}
 	}
 	return ERROR_OK;
@@ -739,6 +767,376 @@ static int cmsis_dap_asdp_write_memory(struct jtag_tap *tap, uint32_t address,
 		uint32_t count, const uint32_t *words, uint32_t *completed)
 {
 	return cmsis_dap_asdp_transfer_memory(tap, address, count, NULL, words, completed);
+}
+
+static void cmsis_dap_asdp_set_tap_ir(struct jtag_tap *tap, uint8_t instruction)
+{
+	memset(tap->cur_instr, 0, DIV_ROUND_UP(tap->ir_length, 8));
+	buf_set_u32(tap->cur_instr, 0, tap->ir_length, instruction);
+	tap->bypass = false;
+	tap_set_state(TAP_IDLE);
+	tap_set_end_state(TAP_IDLE);
+}
+
+static int cmsis_dap_asdp_edmx_validate_operations(const uint8_t *operations,
+		uint8_t operations_size, uint8_t operation_count, uint8_t *expected_output)
+{
+	unsigned int offset = 0;
+	unsigned int output_size = 0;
+	for (unsigned int i = 0; i < operation_count; i++) {
+		if (offset >= operations_size)
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		uint8_t opcode = operations[offset];
+		unsigned int size;
+		switch (opcode) {
+		case 0x01:
+			if (offset + 2 <= operations_size && operations[offset + 1] > 0x0f)
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			size = 2;
+			output_size += 4;
+			break;
+		case 0x03:
+			if (offset + 2 <= operations_size && operations[offset + 1] > 0x7f)
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			size = 2;
+			output_size += 4;
+			break;
+		case 0x02:
+		case 0x04:
+			size = 6;
+			break;
+		case 0x05:
+			size = 1;
+			output_size += 4;
+			break;
+		case 0x06:
+			size = 5;
+			break;
+		case 0x07:
+			size = 11;
+			if (offset + size <= operations_size &&
+					(operations[offset + 1] & ~0x81 ||
+					((operations[offset + 1] & 1) ?
+						operations[offset + 2] > 0x7f :
+						operations[offset + 2] > 0x0f)))
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			break;
+		case 0x10:
+			if (offset + 3 > operations_size)
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			if ((operations[offset + 1] & ~3) || !operations[offset + 2])
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			if (operations[offset + 2] > asdp_edmx_max_repeat)
+				return ERROR_NOT_IMPLEMENTED;
+			size = 19 + ((operations[offset + 1] & 1) ?
+				4 * operations[offset + 2] : 0);
+			if (operations[offset + 1] & 2)
+				output_size += 4 * operations[offset + 2];
+			break;
+		default:
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+		if (offset + size > operations_size)
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		offset += size;
+	}
+	if (offset != operations_size || output_size > UINT8_MAX)
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	*expected_output = output_size;
+	return ERROR_OK;
+}
+
+static int cmsis_dap_asdp_edmx_output_prefix(const uint8_t *operations,
+		uint8_t operations_size, uint8_t operation_count,
+		uint8_t completed_operations, uint8_t completed_iterations,
+		uint8_t *output_size)
+{
+	unsigned int offset = 0;
+	unsigned int prefix_size = 0;
+	for (unsigned int i = 0; i < operation_count; i++) {
+		uint8_t opcode = operations[offset];
+		unsigned int size;
+		unsigned int operation_output = 0;
+		if (opcode == 0x01 || opcode == 0x03) {
+			size = 2;
+			operation_output = 4;
+		} else if (opcode == 0x02 || opcode == 0x04) {
+			size = 6;
+		} else if (opcode == 0x05) {
+			size = 1;
+			operation_output = 4;
+		} else if (opcode == 0x06) {
+			size = 5;
+		} else if (opcode == 0x07) {
+			size = 11;
+		} else {
+			uint8_t flags = operations[offset + 1];
+			uint8_t repeat = operations[offset + 2];
+			size = 19 + ((flags & 1) ? 4 * repeat : 0);
+			if (flags & 2)
+				operation_output = 4 * repeat;
+		}
+
+		if (i < completed_operations) {
+			prefix_size += operation_output;
+		} else if (i == completed_operations && completed_iterations) {
+			if (opcode != 0x10 || !(operations[offset + 1] & 2) ||
+					completed_iterations > operations[offset + 2])
+				return ERROR_JTAG_DEVICE_ERROR;
+			prefix_size += 4 * completed_iterations;
+		}
+		offset += size;
+	}
+	if (offset != operations_size || completed_operations > operation_count ||
+			(completed_operations == operation_count && completed_iterations) ||
+			prefix_size > UINT8_MAX)
+		return ERROR_JTAG_DEVICE_ERROR;
+	*output_size = prefix_size;
+	return ERROR_OK;
+}
+
+static int cmsis_dap_asdp_edmx_decode_response(struct jtag_tap *tap,
+		struct nds32_edm_request *request, uint16_t tag, unsigned int response_size,
+		uint8_t expected_output, bool stop_latched, uint8_t *status_out)
+{
+	struct cmsis_dap *dap = cmsis_dap_handle;
+	uint8_t *response = dap->response;
+	if (response_size < 12)
+		return ERROR_JTAG_DEVICE_ERROR;
+
+	uint8_t status = response[1];
+	uint8_t done = response[4];
+	uint8_t iterations = response[5];
+	uint8_t phase = response[6];
+	uint8_t ir = response[7];
+	uint32_t value = le_to_h_u32(response + 8);
+	unsigned int available_data = response_size - 12;
+	uint8_t data_size = 0;
+	bool valid = response[0] == asdp_edmx_id &&
+		le_to_h_u16(response + 2) == tag &&
+		done <= request->operation_count &&
+		available_data <= dap->packet_usable_size - 12;
+	if (valid && cmsis_dap_asdp_edmx_output_prefix(request->operations,
+			request->operations_size, request->operation_count, done, iterations,
+			&data_size) != ERROR_OK)
+		valid = false;
+	if (valid)
+		valid = data_size <= expected_output && available_data >= data_size;
+	if (status == 0) {
+		valid = valid && done == request->operation_count && !iterations && !phase &&
+			ir < 16 && !value && data_size == expected_output;
+	} else if (status == 1 || status == 2) {
+		valid = valid && !done && !iterations && !phase && ir == 0xff &&
+			!data_size;
+	} else if (status == 4) {
+		valid = valid && ir == 0xff && phase <= 4 &&
+			iterations <= asdp_edmx_max_repeat;
+	} else if (status == 5) {
+		/* IR ff: the deadline expired before the first scan; nothing changed. */
+		valid = valid && phase >= 1 && phase <= 4 &&
+			iterations <= asdp_edmx_max_repeat &&
+			(ir < 16 || (ir == 0xff && !done && !iterations && !data_size &&
+				(phase == 1 || phase == 3)));
+	} else if (status == 8) {
+		valid = valid && phase == 4 && ir < 16 &&
+			iterations <= asdp_edmx_max_repeat;
+	} else {
+		valid = false;
+	}
+	if (!valid)
+		return ERROR_JTAG_DEVICE_ERROR;
+
+	request->output_size = data_size;
+	request->completed_operations = done;
+	request->completed_iterations = iterations;
+	request->failed_phase = phase;
+	request->final_ir = ir;
+	request->condition = value;
+	if (data_size && request->output)
+		memcpy(request->output, response + 12, data_size);
+	*status_out = status;
+
+	if (status == 0 || status == 5 || status == 8) {
+		if (ir != 0xff)
+			cmsis_dap_asdp_set_tap_ir(tap, ir);
+		if (status == 5) {
+			LOG_ERROR("ASDP EDMX operation timed out (phase %u, condition 0x%08"
+				PRIx32 ")", phase, value);
+			request->result = ERROR_TARGET_TIMEOUT;
+		} else if (status == 8) {
+			LOG_ERROR("ASDP EDMX operation stopped (condition 0x%08" PRIx32 ")", value);
+			request->result = ERROR_TARGET_FAILURE;
+		} else {
+			request->result = ERROR_OK;
+		}
+		return ERROR_OK;
+	}
+
+	if (status == 1) {
+		LOG_ERROR("ASDP EDMX rejected the operation list as malformed");
+		request->result = ERROR_COMMAND_ARGUMENT_INVALID;
+		return ERROR_OK;
+	}
+	if (status == 2 && stop_latched) {
+		request->result = ERROR_TARGET_FAILURE;
+		return ERROR_OK;
+	}
+
+	asdp_connected = false;
+	memset(tap->cur_instr, 0xff, DIV_ROUND_UP(tap->ir_length, 8));
+	tap_set_state(TAP_INVALID);
+	if (status == 4) {
+		LOG_ERROR("ASDP EDMX execution fault (phase %u); recover the adapter clock", phase);
+		request->result = ERROR_JTAG_DEVICE_ERROR;
+		return ERROR_OK;
+	}
+	if (status == 2)
+		LOG_ERROR("ASDP EDMX rejected the operation list (owner/state/fault latch)");
+	else
+		LOG_ERROR("ASDP EDMX returned unsupported status 0x%02x", status);
+	request->result = ERROR_JTAG_DEVICE_ERROR;
+	return ERROR_OK;
+}
+
+static int cmsis_dap_asdp_edm_execute_batch(struct jtag_tap *tap,
+		struct nds32_edm_request *requests, unsigned int request_count)
+{
+	struct cmsis_dap *dap = cmsis_dap_handle;
+	if (!andes_sdp || !asdp_edmx_id || !asdp_edmx_max_operations ||
+			!asdp_edmx_max_repeat || !tap->enabled ||
+			tap->ir_length < 4 || tap->ir_length > 32 ||
+			jtag_tap_count_enabled() != 1)
+		return ERROR_NOT_IMPLEMENTED;
+	if (!asdp_connected || asdp_transport_error) {
+		LOG_ERROR("ASDP connection is unusable; reinitialize before EDMX operations");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+	if (!requests || !request_count || request_count > MAX_PENDING_REQUESTS)
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+
+	uint8_t expected_outputs[MAX_PENDING_REQUESTS];
+	uint16_t tags[MAX_PENDING_REQUESTS];
+	for (unsigned int i = 0; i < request_count; i++) {
+		struct nds32_edm_request *request = &requests[i];
+		request->output_size = 0;
+		request->completed_operations = 0;
+		request->completed_iterations = 0;
+		request->failed_phase = 0;
+		request->final_ir = 0xff;
+		request->condition = 0;
+		request->result = ERROR_NOT_IMPLEMENTED;
+		if (!request->operations || !request->operations_size ||
+				!request->operation_count)
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		if (request->operation_count > asdp_edmx_max_operations)
+			return ERROR_NOT_IMPLEMENTED;
+		int retval = cmsis_dap_asdp_edmx_validate_operations(request->operations,
+			request->operations_size, request->operation_count, &expected_outputs[i]);
+		if (retval != ERROR_OK)
+			return retval;
+		if (expected_outputs[i] > request->output_capacity ||
+				(expected_outputs[i] && !request->output))
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		if (12u + request->operations_size > dap->packet_usable_size ||
+				expected_outputs[i] > dap->packet_usable_size - 12)
+			return ERROR_NOT_IMPLEMENTED;
+	}
+
+	int retval = jtag_execute_queue();
+	if (retval != ERROR_OK)
+		return retval;
+	if (tap_get_state() != TAP_IDLE) {
+		LOG_ERROR("ASDP EDMX requires TAP_IDLE");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+
+	unsigned int window = cmsis_dap_quirk_mode ? 1 :
+		MIN(dap->packet_count, MAX_PENDING_REQUESTS);
+	if (!window)
+		return ERROR_NOT_IMPLEMENTED;
+	bool stop_latched = false;
+	for (unsigned int base = 0; base < request_count;) {
+		unsigned int n = MIN(window, request_count - base);
+		int timeout = TIMEOUT_MS + asdp_edmx_timeout_ms;
+		for (unsigned int i = 0; i < n; i++) {
+			struct nds32_edm_request *request = &requests[base + i];
+			tags[i] = asdp_next_tag++;
+			dap->command[0] = asdp_edmx_id;
+			dap->command[1] = (base + i == 0) ? 1 : 0;
+			h_u16_to_le(dap->command + 2, tags[i]);
+			dap->command[4] = tap->ir_length;
+			dap->command[5] = request->operation_count;
+			h_u16_to_le(dap->command + 6, asdp_edmx_timeout_ms);
+			h_u32_to_le(dap->command + 8, request->stop_mask);
+			memcpy(dap->command + 12, request->operations, request->operations_size);
+			if (LOG_LEVEL_IS(LOG_LVL_DEBUG)) {
+				char hex[3 * 64 + 1] = "";
+				for (unsigned int j = 0; j < 12u + request->operations_size && j < 64; j++)
+					snprintf(hex + 3 * j, 4, " %02x", dap->command[j]);
+				LOG_DEBUG("ASDP EDMX request:%s", hex);
+			}
+			dap->pending_fifo_put_idx = i;
+			if (dap->backend->write(dap, 12 + request->operations_size, timeout) < 0)
+				goto transport_error;
+		}
+		for (unsigned int i = 0; i < n; i++) {
+			struct nds32_edm_request *request = &requests[base + i];
+			dap->pending_fifo_get_idx = i;
+			int length = dap->backend->read(dap, timeout, CMSIS_DAP_BLOCKING);
+			if (length < 0)
+				goto transport_error;
+			uint8_t status = 0xff;
+			retval = cmsis_dap_asdp_edmx_decode_response(tap, request, tags[i],
+				length, expected_outputs[base + i], stop_latched, &status);
+			if (retval != ERROR_OK) {
+				LOG_ERROR("Malformed ASDP EDMX response for tag %u", tags[i]);
+				goto transport_error;
+			}
+			if (status == 2 || status == 4 || status == 5 || status == 8)
+				stop_latched = true;
+			keep_alive();
+		}
+		base += n;
+		dap->pending_fifo_put_idx = dap->pending_fifo_get_idx = 0;
+	}
+	return ERROR_OK;
+
+transport_error:
+	LOG_ERROR("ASDP EDMX transport/protocol failed; aborting without retry");
+	dap->backend->cancel_all(dap);
+	dap->pending_fifo_put_idx = dap->pending_fifo_get_idx = 0;
+	asdp_connected = false;
+	asdp_transport_error = true;
+	memset(tap->cur_instr, 0xff, DIV_ROUND_UP(tap->ir_length, 8));
+	tap_set_state(TAP_INVALID);
+	return ERROR_JTAG_DEVICE_ERROR;
+}
+
+static int cmsis_dap_asdp_edm_execute(struct jtag_tap *tap,
+		const uint8_t *operations, uint8_t operations_size, uint8_t operation_count,
+		uint32_t stop_mask, uint8_t *output, uint8_t output_capacity,
+		uint8_t *output_size, uint8_t *completed_operations,
+		uint8_t *completed_iterations, uint8_t *failed_phase,
+		uint8_t *final_ir, uint32_t *condition)
+{
+	struct nds32_edm_request request = {
+		.operations = operations,
+		.operations_size = operations_size,
+		.operation_count = operation_count,
+		.stop_mask = stop_mask,
+		.output = output,
+		.output_capacity = output_capacity,
+	};
+	int retval = cmsis_dap_asdp_edm_execute_batch(tap, &request, 1);
+	*output_size = request.output_size;
+	*completed_operations = request.completed_operations;
+	*completed_iterations = request.completed_iterations;
+	*failed_phase = request.failed_phase;
+	*final_ir = request.final_ir;
+	*condition = request.condition;
+	if (retval != ERROR_OK)
+		return retval;
+	return request.result;
 }
 
 static int cmsis_dap_asdp_tms(unsigned int count, const uint8_t *sequence)
@@ -2216,12 +2614,16 @@ static int cmsis_dap_add_tms_sequence(const uint8_t *sequence, int s_len)
 	   because even though it seems ridiculously inefficient, it
 	   allows us to combine TMS and scan sequences into the same
 	   USB packet. */
-	/* TODO: combine runs of the same tms value */
-	for (int i = 0; i < s_len; ++i) {
+	for (int i = 0; i < s_len;) {
 		bool bit = (sequence[i / 8] & (1 << (i % 8))) != 0;
-		int retval = cmsis_dap_add_jtag_sequence(1, NULL, 0, bit, NULL, 0);
+		int run = 1;
+		while (i + run < s_len &&
+				((sequence[(i + run) / 8] & (1 << ((i + run) % 8))) != 0) == bit)
+			run++;
+		int retval = cmsis_dap_add_jtag_sequence(run, NULL, 0, bit, NULL, 0);
 		if (retval != ERROR_OK)
 			return retval;
+		i += run;
 	}
 
 	return ERROR_OK;
@@ -2409,16 +2811,9 @@ static int cmsis_dap_execute_pathmove(struct jtag_command *cmd)
 
 static int cmsis_dap_stableclocks(unsigned int num_cycles)
 {
-	uint8_t tms = tap_get_state() == TAP_RESET;
-	/* TODO: Perform optimizations? */
-	/* Execute num_cycles. */
-	for (unsigned int i = 0; i < num_cycles; i++) {
-		int retval = cmsis_dap_add_tms_sequence(&tms, 1);
-		if (retval != ERROR_OK)
-			return retval;
-	}
-
-	return ERROR_OK;
+	bool tms = tap_get_state() == TAP_RESET;
+	/* Long runs are split into 64-clock records by cmsis_dap_add_jtag_sequence(). */
+	return cmsis_dap_add_jtag_sequence(num_cycles, NULL, 0, tms, NULL, 0);
 }
 
 static int cmsis_dap_runtest(unsigned int num_cycles)
@@ -2918,6 +3313,8 @@ static struct jtag_interface cmsis_dap_interface = {
 	.execute_queue = cmsis_dap_execute_queue,
 	.nds32_read_memory = cmsis_dap_asdp_read_memory,
 	.nds32_write_memory = cmsis_dap_asdp_write_memory,
+	.nds32_edm_execute = cmsis_dap_asdp_edm_execute,
+	.nds32_edm_execute_batch = cmsis_dap_asdp_edm_execute_batch,
 };
 
 struct adapter_driver cmsis_dap_adapter_driver = {
