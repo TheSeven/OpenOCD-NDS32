@@ -364,14 +364,6 @@ int nds32_v3_target_request_data(struct target *target,
 	return ERROR_OK;
 }
 
-int nds32_v3_checksum_memory(struct target *target,
-		target_addr_t address, uint32_t count, uint32_t *checksum)
-{
-	LOG_WARNING("Not implemented: %s", __func__);
-
-	return ERROR_FAIL;
-}
-
 /**
  * find out which watchpoint hits
  * get exception address and compare the address to watchpoints
@@ -424,19 +416,25 @@ int nds32_v3_target_create_common(struct target *target, struct nds32 *nds32)
 	return nds32_init_arch_info(target, nds32);
 }
 
-int nds32_v3_run_algorithm(struct target *target,
-		int num_mem_params,
-		struct mem_param *mem_params,
-		int num_reg_params,
-		struct reg_param *reg_params,
-		target_addr_t entry_point,
-		target_addr_t exit_point,
-		unsigned int timeout_ms,
-		void *arch_info)
+/* The working area is plain physical RAM: with the caches off, bus accesses
+ * are equivalent to the much slower CPU accesses there. */
+static bool nds32_v3_bus_equivalent(struct target *target, target_addr_t address,
+		uint32_t size)
 {
-	LOG_WARNING("Not implemented: %s", __func__);
+	struct nds32_memory *memory = &target_to_nds32(target)->memory;
 
-	return ERROR_FAIL;
+	return memory->access_channel == NDS_MEMORY_ACC_CPU &&
+		target->working_area_phys_spec &&
+		address >= target->working_area_phys &&
+		address + size <= target->working_area_phys + target->working_area_size &&
+		!(memory->dcache.line_size && memory->dcache.enable) &&
+		!(memory->icache.line_size && memory->icache.enable);
+}
+
+static void nds32_v3_set_access_channel(struct target *target, enum nds_memory_access channel)
+{
+	target_to_nds32(target)->memory.access_channel = channel;
+	aice_memory_access(target_to_aice(target), channel);
 }
 
 int nds32_v3_read_buffer(struct target *target, target_addr_t address,
@@ -484,6 +482,13 @@ int nds32_v3_read_buffer(struct target *target, target_addr_t address,
 		origin_access_channel = memory->access_channel;
 		memory->access_channel = NDS_MEMORY_ACC_BUS;
 		aice_memory_access(aice, NDS_MEMORY_ACC_BUS);
+	}
+
+	if (!nds32->hit_syscall && nds32_v3_bus_equivalent(target, address, size)) {
+		nds32_v3_set_access_channel(target, NDS_MEMORY_ACC_BUS);
+		result = nds32_read_buffer(target, address, size, buffer);
+		nds32_v3_set_access_channel(target, NDS_MEMORY_ACC_CPU);
+		return result;
 	}
 
 	result = nds32_read_buffer(target, address, size, buffer);
@@ -553,6 +558,13 @@ int nds32_v3_write_buffer(struct target *target, target_addr_t address,
 			aice_memory_access(aice, NDS_MEMORY_ACC_CPU);
 		}
 
+		return result;
+	}
+
+	if (nds32_v3_bus_equivalent(target, address, size)) {
+		nds32_v3_set_access_channel(target, NDS_MEMORY_ACC_BUS);
+		int result = nds32_write_buffer(target, address, size, buffer);
+		nds32_v3_set_access_channel(target, NDS_MEMORY_ACC_CPU);
 		return result;
 	}
 

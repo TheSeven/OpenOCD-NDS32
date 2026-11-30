@@ -315,6 +315,17 @@ static void nds32_edm_seq_exec(struct nds32_edm_seq *seq, uint8_t flags,
 		&dtr_value);
 }
 
+/* One EXEC iterated once per DTR value; up to 8 values fit one request */
+static void nds32_edm_seq_exec_each(struct nds32_edm_seq *seq,
+		const uint32_t instructions[4], const uint32_t *dtr_values, uint8_t repeat)
+{
+	assert(repeat >= 1 && repeat <= 8);
+	uint8_t *operation = nds32_edm_seq_op(seq, 19 + 4 * repeat, 0, NULL);
+	unsigned int offset = 0;
+	nds32_edm_edmx_append_exec(operation, &offset, 1, repeat, instructions,
+		dtr_values);
+}
+
 static void nds32_edm_seq_write(struct nds32_edm_seq *seq, uint8_t opcode,
 		uint8_t reg, uint32_t value)
 {
@@ -1736,6 +1747,59 @@ static int nds32_edm_cache_ctl(uint32_t coreid, uint32_t subtype, uint32_t addre
 	return result;
 }
 
+static int nds32_edm_cache_ctl_lines(uint32_t coreid, uint32_t subtype,
+		const uint32_t *addresses, unsigned int count)
+{
+	uint32_t instructions[4] = { MFSR_DTR(R0), 0, DSB, BEQ_MINUS_12 };
+	switch (subtype) {
+	case AICE_CACHE_CTL_L1D_VA_INVAL:
+		instructions[1] = L1D_VA_INVAL(R0);
+		break;
+	case AICE_CACHE_CTL_L1D_VA_WB:
+		instructions[1] = L1D_VA_WB(R0);
+		break;
+	case AICE_CACHE_CTL_L1D_VA_WBINVAL:
+		instructions[1] = L1D_VA_WBINVAL(R0);
+		break;
+	case AICE_CACHE_CTL_L1D_IX_WBINVAL:
+		instructions[1] = L1D_IX_WBINVAL(R0);
+		break;
+	case AICE_CACHE_CTL_L1I_VA_INVAL:
+		instructions[1] = L1I_VA_INVAL(R0);
+		instructions[2] = ISB;
+		break;
+	case AICE_CACHE_CTL_L1I_IX_INVAL:
+		instructions[1] = L1I_IX_INVAL(R0);
+		instructions[2] = ISB;
+		break;
+	default:
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+
+	if (!core_info[coreid].cache_init)
+		CHECK_RETVAL(nds32_edm_init_cache(coreid));
+
+	struct nds32_edm_seq seq;
+	unsigned int done = 0;
+	while (done < count) {
+		nds32_edm_seq_init(coreid, &seq);
+		unsigned int n = 0;
+		while (done + n < count && seq.count < NDS32_EDMX_MAX_REQUESTS) {
+			uint8_t repeat = MIN(count - done - n, 8);
+			nds32_edm_seq_exec_each(&seq, instructions, addresses + done + n, repeat);
+			n += repeat;
+		}
+		unsigned int failed;
+		int result = nds32_edm_seq_execute(coreid, &seq, &failed);
+		if (result == ERROR_TARGET_FAILURE)
+			return nds32_edm_handle_edmx_stop(coreid, seq.requests[failed].condition);
+		if (result != ERROR_OK)
+			return result;
+		done += n;
+	}
+	return ERROR_OK;
+}
+
 static int nds32_edm_program_edm(uint32_t coreid, char *command_sequence)
 {
 	char *command_str;
@@ -2024,6 +2088,25 @@ static int nds32_edm_reset(uint32_t coreid, enum aice_srst_type_s reset)
 	return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
 }
 
+/* A DBGI requested while the core is in debug mode stays pending (EDM 3.11+)
+ * and, with DEH_SEL set, is taken at the reset vector after a system reset. */
+static int nds32_edm_prepare_reset(uint32_t coreid, bool halt)
+{
+	if (core_info[coreid].edm_version < 0x1011)
+		return ERROR_NOT_IMPLEMENTED;
+
+	if (!halt)
+		return aice_write_misc(coreid, NDS_EDM_MISC_EDM_CMDR, 3);
+
+	if (core_info[coreid].core_state != AICE_TARGET_HALTED)
+		return ERROR_TARGET_NOT_HALTED;
+
+	uint32_t edm_ctl;
+	CHECK_RETVAL(aice_read_edmsr(coreid, NDS_EDM_SR_EDM_CTL, &edm_ctl));
+	CHECK_RETVAL(aice_write_edmsr(coreid, NDS_EDM_SR_EDM_CTL, edm_ctl | 0x80000000));
+	return aice_write_misc(coreid, NDS_EDM_MISC_EDM_CMDR, 0);
+}
+
 static int nds32_edm_command_mode(enum aice_command_mode mode)
 {
 	if (mode == AICE_COMMAND_MODE_NORMAL || mode == AICE_COMMAND_MODE_PACK)
@@ -2056,6 +2139,7 @@ int nds32_jtag_edm_quit(uint32_t coreid)
 
 static struct aice_port_api_s nds32_edm_api = {
 	.assert_srst = nds32_edm_reset,
+	.prepare_reset = nds32_edm_prepare_reset,
 	.run = nds32_edm_run,
 	.halt = nds32_edm_halt,
 	.step = nds32_edm_step,
@@ -2076,6 +2160,7 @@ static struct aice_port_api_s nds32_edm_api = {
 	.memory_mode = nds32_edm_memory_mode,
 	.read_tlb = nds32_edm_read_tlb,
 	.cache_ctl = nds32_edm_cache_ctl,
+	.cache_ctl_lines = nds32_edm_cache_ctl_lines,
 	.program_edm = nds32_edm_program_edm,
 	.set_command_mode = nds32_edm_command_mode,
 	.execute = nds32_edm_execute,

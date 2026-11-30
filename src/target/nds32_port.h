@@ -84,6 +84,9 @@ enum aice_cache_ctl_type {
 	AICE_CACHE_CTL_L1D_VA_WB,
 	AICE_CACHE_CTL_L1I_INVALALL,
 	AICE_CACHE_CTL_L1I_VA_INVAL,
+	AICE_CACHE_CTL_L1D_VA_WBINVAL,
+	AICE_CACHE_CTL_L1D_IX_WBINVAL,
+	AICE_CACHE_CTL_L1I_IX_INVAL,
 };
 
 enum aice_command_mode {
@@ -127,6 +130,10 @@ struct aice_port_api_s {
 	int (*set_jtag_clock)(uint32_t a_clock);
 	/** */
 	int (*assert_srst)(uint32_t coreid, enum aice_srst_type_s srst);
+	/** Makes the core enter debug mode at the reset vector after the next
+	 * system reset (halt) or run from it (!halt); the core must be halted
+	 * for halt. Optional. */
+	int (*prepare_reset)(uint32_t coreid, bool halt);
 	/** */
 	int (*run)(uint32_t coreid);
 	/** */
@@ -178,6 +185,10 @@ struct aice_port_api_s {
 
 	/** */
 	int (*cache_ctl)(uint32_t coreid, uint32_t subtype, uint32_t address);
+
+	/** apply one VA cache operation to each address, batched */
+	int (*cache_ctl_lines)(uint32_t coreid, uint32_t subtype,
+			const uint32_t *addresses, unsigned int count);
 
 	/** */
 	int (*set_retry_times)(uint32_t a_retry_times);

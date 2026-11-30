@@ -224,10 +224,17 @@ static int nds32_v3_deassert_reset(struct target *target)
 	} else
 		switch_to_v3_stack = false;
 
-	CHECK_RETVAL(nds32_poll(target));
+	/* the first poll after a reset may only report and clear DBGER.CRST */
+	for (int i = 0; i < 2 && target->state != TARGET_HALTED; i++) {
+		CHECK_RETVAL(nds32_poll(target));
+		if (target->state != TARGET_RESET)
+			break;
+	}
 
 	if (target->state != TARGET_HALTED) {
-		/* reset only */
+		if (!target->reset_halt)
+			return ERROR_OK;
+
 		LOG_WARNING("%s: ran after reset and before halt ...",
 				target_name(target));
 		retval = target_halt(target);
@@ -257,6 +264,10 @@ static int nds32_v3_deassert_reset(struct target *target)
 				nds32_set_mapped_reg(nds32, IR11, value);
 			}
 		}
+
+		/* the core was halted when the reset was asserted */
+		if (!target->reset_halt)
+			return target_resume(target, true, 0, false, false);
 	}
 
 	return ERROR_OK;
@@ -475,7 +486,7 @@ struct target_type nds32_v3_target = {
 	.read_memory = nds32_v3_read_memory,
 	.write_memory = nds32_v3_write_memory,
 
-	.checksum_memory = nds32_v3_checksum_memory,
+	.checksum_memory = nds32_checksum_memory,
 
 	/* breakpoint/watchpoint */
 	.add_breakpoint = nds32_v3_add_breakpoint,
@@ -490,7 +501,7 @@ struct target_type nds32_v3_target = {
 	.read_phys_memory = nds32_read_phys_memory,
 	.write_phys_memory = nds32_write_phys_memory,
 
-	.run_algorithm = nds32_v3_run_algorithm,
+	.run_algorithm = nds32_run_algorithm,
 
 	.commands = nds32_command_handlers,
 	.target_create = nds32_v3_target_create,

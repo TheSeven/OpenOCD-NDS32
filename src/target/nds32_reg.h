@@ -170,6 +170,9 @@ enum nds32_reg_number_s {
 	IDR0,
 	IDR1,
 	SECUR0,
+	HSPR0, /* hardware stack protection */
+	HSPR1,
+	HSPR2,
 	D0L24, /* audio registers */
 	D1L24,
 	I0,
@@ -285,6 +288,7 @@ enum nds32_reg_type_s {
 	NDS32_REG_TYPE_IDR,
 	NDS32_REG_TYPE_AUMR,
 	NDS32_REG_TYPE_SECURE,
+	NDS32_REG_TYPE_HSPR,
 	NDS32_REG_TYPE_FPU,
 };
 

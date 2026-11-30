@@ -50,6 +50,13 @@ static inline int aice_assert_srst(struct aice_port_s *aice,
 	return aice->port->api->assert_srst(aice->coreid, srst);
 }
 
+static inline int aice_prepare_reset(struct aice_port_s *aice, bool halt)
+{
+	if (!aice->port->api->prepare_reset)
+		return ERROR_NOT_IMPLEMENTED;
+	return aice->port->api->prepare_reset(aice->coreid, halt);
+}
+
 static inline int aice_run(struct aice_port_s *aice)
 {
 	return aice->port->api->run(aice->coreid);
@@ -77,6 +84,14 @@ static inline int aice_read_registers(struct aice_port_s *aice,
 	if (!aice->port->api->read_regs)
 		return ERROR_NOT_IMPLEMENTED;
 	return aice->port->api->read_regs(aice->coreid, nums, values, count);
+}
+
+static inline int aice_cache_ctl_lines(struct aice_port_s *aice, uint32_t subtype,
+		const uint32_t *addresses, unsigned int count)
+{
+	if (!aice->port->api->cache_ctl_lines)
+		return ERROR_NOT_IMPLEMENTED;
+	return aice->port->api->cache_ctl_lines(aice->coreid, subtype, addresses, count);
 }
 
 static inline int aice_write_registers(struct aice_port_s *aice,

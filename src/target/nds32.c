@@ -11,6 +11,7 @@
 
 #include <helper/log.h>
 #include <helper/binarybuffer.h>
+#include "algorithm.h"
 #include "nds32.h"
 #include "nds32_aice.h"
 #include "nds32_tlb.h"
@@ -45,15 +46,6 @@ static const int nds32_lm_size_table[16] = {
 	1024 * 1024,
 	1 * 1024,
 	2 * 1024,
-};
-
-static const int nds32_line_size_table[6] = {
-	0,
-	8,
-	16,
-	32,
-	64,
-	128,
 };
 
 static int nds32_get_core_reg(struct reg *reg)
@@ -482,7 +474,7 @@ static struct reg_cache *nds32_build_reg_cache(struct target *target,
 
 		if (reg_arch_info[i].num >= R0 && reg_arch_info[i].num <= IFC_LP)
 			reg_list[i].feature->name = "org.gnu.gdb.nds32.core";
-		else if (reg_arch_info[i].num >= CR0 && reg_arch_info[i].num <= SECUR0)
+		else if (reg_arch_info[i].num >= CR0 && reg_arch_info[i].num <= HSPR2)
 			reg_list[i].feature->name = "org.gnu.gdb.nds32.system";
 		else if (reg_arch_info[i].num >= D0L24 && reg_arch_info[i].num <= CBE3)
 			reg_list[i].feature->name = "org.gnu.gdb.nds32.audio";
@@ -1266,6 +1258,7 @@ static void nds32_init_config(struct nds32 *nds32)
 	misc_config->ifc = (value_cr4 >> 19) & 0x1;
 	misc_config->mcu = (value_cr4 >> 20) & 0x1;
 	misc_config->shadow = (value_cr4 >> 21) & 0x7;
+	misc_config->hsp = (value_cr4 >> 27) & 0x1;
 	misc_config->ex9 = (value_cr4 >> 24) & 0x1;
 
 	nds32_init_memory_config(nds32);
@@ -1553,6 +1546,13 @@ static int nds32_init_option_registers(struct nds32 *nds32)
 			((struct nds32_reg *)reg_cache->reg_list[IDR0].arch_info)->enable = false;
 	}
 
+	if (misc_config->hsp) {
+		((struct nds32_reg *)reg_cache->reg_list[HSPR0].arch_info)->enable = true;
+		((struct nds32_reg *)reg_cache->reg_list[HSPR1].arch_info)->enable = true;
+		if (misc_config->shadow == 1)
+			((struct nds32_reg *)reg_cache->reg_list[HSPR2].arch_info)->enable = true;
+	}
+
 	uint32_t ir3_value;
 	uint32_t ivb_prog_pri_lvl;
 	uint32_t ivb_ivic_ver;
@@ -1710,7 +1710,7 @@ int nds32_restore_context(struct target *target)
 			nds32_write_fdr(nds32, reg_arch_info->num, val);
 			reg->dirty = false;
 		} else {
-			nums[count] = reg_arch_info->num;
+			nums[count] = nds32->register_map(nds32, reg_arch_info->num);
 			values[count] = buf_get_u32(reg_arch_info->value, 0, 32);
 			regs[count] = reg;
 			count++;
@@ -1865,62 +1865,106 @@ int nds32_virtual_to_physical(struct target *target, target_addr_t address, targ
 	return ERROR_FAIL;
 }
 
-int nds32_cache_sync(struct target *target, target_addr_t address, uint32_t length)
+/* Applies one cache operation to every line, batched when supported */
+static int nds32_cache_ctl_lines(struct target *target, uint32_t subtype,
+		uint32_t *addresses, unsigned int count)
 {
 	struct aice_port_s *aice = target_to_aice(target);
-	struct nds32 *nds32 = target_to_nds32(target);
-	struct nds32_cache *dcache = &(nds32->memory.dcache);
-	struct nds32_cache *icache = &(nds32->memory.icache);
-	uint32_t dcache_line_size = nds32_line_size_table[dcache->line_size];
-	uint32_t icache_line_size = nds32_line_size_table[icache->line_size];
-	uint32_t cur_address;
-	int result;
-	uint32_t start_line, end_line;
-	uint32_t cur_line;
 
-	if ((dcache->line_size != 0) && (dcache->enable == true)) {
-		/* address / dcache_line_size */
-		start_line = address >> (dcache->line_size + 2);
-		/* (address + length - 1) / dcache_line_size */
-		end_line = (address + length - 1) >> (dcache->line_size + 2);
+	int result = aice_cache_ctl_lines(aice, subtype, addresses, count);
+	if (result != ERROR_NOT_IMPLEMENTED)
+		return result;
 
-		for (cur_address = address, cur_line = start_line;
-				cur_line <= end_line;
-				cur_address += dcache_line_size, cur_line++) {
-			/* D$ write back */
-			result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_VA_WB, cur_address);
-			if (result != ERROR_OK)
-				return result;
-
-			/* D$ invalidate */
-			result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_VA_INVAL, cur_address);
-			if (result != ERROR_OK)
-				return result;
-		}
+	switch (subtype) {
+	case AICE_CACHE_CTL_L1D_IX_WBINVAL:
+		result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_WBALL, 0);
+		if (result == ERROR_OK)
+			result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_INVALALL, 0);
+		return result;
+	case AICE_CACHE_CTL_L1I_IX_INVAL:
+		return aice_cache_ctl(aice, AICE_CACHE_CTL_L1I_INVALALL, 0);
 	}
 
-	if ((icache->line_size != 0) && (icache->enable == true)) {
-		/*  address / icache_line_size */
-		start_line = address >> (icache->line_size + 2);
-		/* (address + length - 1) / icache_line_size */
-		end_line = (address + length - 1) >> (icache->line_size + 2);
+	for (unsigned int i = 0; i < count; i++) {
+		if (subtype == AICE_CACHE_CTL_L1D_VA_WBINVAL) {
+			result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_VA_WB, addresses[i]);
+			if (result == ERROR_OK)
+				result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1D_VA_INVAL, addresses[i]);
+		} else {
+			result = aice_cache_ctl(aice, subtype, addresses[i]);
+		}
+		if (result != ERROR_OK)
+			return result;
+	}
+	return ERROR_OK;
+}
 
-		for (cur_address = address, cur_line = start_line;
-				cur_line <= end_line;
-				cur_address += icache_line_size, cur_line++) {
+/* Writes back and invalidates D$ lines, then invalidates I$ lines, covering
+ * [address, address + length). A range larger than a cache is handled with
+ * index operations over the whole cache instead. */
+static int nds32_cache_sync_one(struct target *target, struct nds32_cache *cache,
+		bool icache, target_addr_t address, uint32_t length)
+{
+	unsigned int line_shift = cache->line_size + 2;
+	unsigned int set_shift = cache->set + 6;
+	uint32_t ways = cache->way + 1;
+	uint32_t entries = ways << set_shift;
+	uint32_t first = address >> line_shift;
+	uint32_t lines = ((address + length - 1) >> line_shift) - first + 1;
+	bool whole = lines >= entries;
+	unsigned int count = whole ? entries : lines;
+	uint32_t *addresses = malloc(count * sizeof(*addresses));
+	if (!addresses)
+		return ERROR_FAIL;
+
+	int result = ERROR_OK;
+	for (unsigned int i = 0; i < count; i++) {
+		if (whole) {
+			addresses[i] = ((i >> set_shift) << (set_shift + line_shift)) |
+				((i & ((1u << set_shift) - 1)) << line_shift);
+		} else if (icache) {
 			/* Because PSW.IT is turned off under debug exception, address MUST
 			 * be physical address.  L1I_VA_INVALIDATE uses PSW.IT to decide
 			 * address translation or not. */
 			target_addr_t physical_addr;
-			if (target->type->virt2phys(target, cur_address, &physical_addr) == ERROR_FAIL)
-				return ERROR_FAIL;
-
-			/* I$ invalidate */
-			result = aice_cache_ctl(aice, AICE_CACHE_CTL_L1I_VA_INVAL, physical_addr);
+			result = target->type->virt2phys(target, (first + i) << line_shift,
+					&physical_addr);
 			if (result != ERROR_OK)
-				return result;
+				break;
+			addresses[i] = physical_addr;
+		} else {
+			addresses[i] = (first + i) << line_shift;
 		}
 	}
+
+	if (result == ERROR_OK) {
+		uint32_t subtype = icache ?
+			(whole ? AICE_CACHE_CTL_L1I_IX_INVAL : AICE_CACHE_CTL_L1I_VA_INVAL) :
+			(whole ? AICE_CACHE_CTL_L1D_IX_WBINVAL : AICE_CACHE_CTL_L1D_VA_WBINVAL);
+		result = nds32_cache_ctl_lines(target, subtype, addresses, count);
+	}
+
+	free(addresses);
+	return result;
+}
+
+int nds32_cache_sync(struct target *target, target_addr_t address, uint32_t length)
+{
+	struct nds32 *nds32 = target_to_nds32(target);
+	struct nds32_cache *dcache = &nds32->memory.dcache;
+	struct nds32_cache *icache = &nds32->memory.icache;
+
+	if (!length)
+		return ERROR_OK;
+
+	if (dcache->line_size != 0 && dcache->enable) {
+		int result = nds32_cache_sync_one(target, dcache, false, address, length);
+		if (result != ERROR_OK)
+			return result;
+	}
+
+	if (icache->line_size != 0 && icache->enable)
+		return nds32_cache_sync_one(target, icache, true, address, length);
 
 	return ERROR_OK;
 }
@@ -2238,9 +2282,13 @@ int nds32_halt(struct target *target)
 		if (aice_halt(aice) != ERROR_OK)
 			return ERROR_FAIL;
 
+	enum target_state previous_state = target->state;
+
 	CHECK_RETVAL(nds32->enter_debug_state(nds32, true));
 
-	CHECK_RETVAL(target_call_event_callbacks(target, TARGET_EVENT_HALTED));
+	CHECK_RETVAL(target_call_event_callbacks(target,
+			previous_state == TARGET_DEBUG_RUNNING ?
+			TARGET_EVENT_DEBUG_HALTED : TARGET_EVENT_HALTED));
 
 	return ERROR_OK;
 }
@@ -2256,6 +2304,8 @@ int nds32_poll(struct target *target)
 
 	if (state == TARGET_HALTED) {
 		if (target->state != TARGET_HALTED) {
+			enum target_state previous_state = target->state;
+
 			/* if false_hit, continue free_run */
 			if (nds32->enter_debug_state(nds32, true) != ERROR_OK) {
 				struct aice_port_s *aice = target_to_aice(target);
@@ -2265,7 +2315,9 @@ int nds32_poll(struct target *target)
 
 			LOG_DEBUG("Change target state to TARGET_HALTED.");
 
-			target_call_event_callbacks(target, TARGET_EVENT_HALTED);
+			target_call_event_callbacks(target,
+					previous_state == TARGET_DEBUG_RUNNING ?
+					TARGET_EVENT_DEBUG_HALTED : TARGET_EVENT_HALTED);
 		}
 	} else if (state == TARGET_RESET) {
 		if (target->state == TARGET_HALTED) {
@@ -2340,6 +2392,237 @@ int nds32_resume(struct target *target, bool current,
 	return ERROR_OK;
 }
 
+/* Write back and invalidate cache lines of working areas in use */
+static int nds32_sync_working_areas(struct target *target)
+{
+	struct nds32 *nds32 = target_to_nds32(target);
+	struct nds32_memory *memory = &nds32->memory;
+
+	if (!(memory->dcache.enable && memory->dcache.line_size) &&
+			!(memory->icache.enable && memory->icache.line_size))
+		return ERROR_OK;
+
+	for (struct working_area *area = target->working_areas; area; area = area->next) {
+		if (area->free)
+			continue;
+		int retval = nds32_cache_sync(target, area->address, area->size);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	return ERROR_OK;
+}
+
+/* Registers an algorithm or its debug exception may change */
+static const unsigned int nds32_algorithm_context[] = {
+	R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15,
+	R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29,
+	R30, R31, PC, D0LO, D0HI, D1LO, D1HI, IR0, IR1, IR2, IR4, IR6, IR9, IR10,
+	HSPR0,
+};
+
+static struct reg *nds32_algorithm_reg(struct nds32 *nds32, const struct reg_param *param)
+{
+	struct reg_cache *cache = nds32->core_cache;
+	struct reg *reg = register_get_by_name(cache, param->reg_name, false);
+
+	if (!reg || reg < cache->reg_list || reg >= cache->reg_list + cache->num_regs ||
+			reg->size != 32 || param->size != 32) {
+		LOG_TARGET_ERROR(nds32->target, "invalid algorithm register parameter '%s'",
+				param->reg_name);
+		return NULL;
+	}
+	return reg;
+}
+
+/**
+ * Runs code on the target with the context of the halted program preserved.
+ * Algorithms must stop with a breakpoint ("break") and must not enable
+ * interrupts. Registers are transferred in batches and only changed
+ * registers are written back when the program resumes.
+ */
+int nds32_run_algorithm(struct target *target,
+		int num_mem_params, struct mem_param *mem_params,
+		int num_reg_params, struct reg_param *reg_params,
+		target_addr_t entry_point, target_addr_t exit_point,
+		unsigned int timeout_ms, void *arch_info)
+{
+	struct nds32 *nds32 = target_to_nds32(target);
+	struct reg *context[ARRAY_SIZE(nds32_algorithm_context)];
+	uint32_t saved[ARRAY_SIZE(nds32_algorithm_context)];
+	unsigned int count = 0;
+	int retval;
+
+	if (target->state != TARGET_HALTED) {
+		LOG_TARGET_ERROR(target, "not halted (run algorithm)");
+		return ERROR_TARGET_NOT_HALTED;
+	}
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(nds32_algorithm_context); i++) {
+		struct reg *reg = nds32_reg_current(nds32, nds32_algorithm_context[i]);
+		if (((struct nds32_reg *)reg->arch_info)->enable)
+			context[count++] = reg;
+	}
+	retval = nds32_prefetch_reg_list(nds32, context, count);
+	if (retval != ERROR_OK)
+		return retval;
+	for (unsigned int i = 0; i < count; i++) {
+		retval = nds32_get_mapped_reg(nds32, context[i] - nds32->core_cache->reg_list, &saved[i]);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	/* The program's stack bound would trap the algorithm's SP. This must be
+	 * written before the deferred SP; restore_context writes SP before HSPR0. */
+	struct reg *hsp_ctl = nds32_reg_current(nds32, HSPR0);
+	if (((struct nds32_reg *)hsp_ctl->arch_info)->enable &&
+			buf_get_u32(hsp_ctl->value, 0, 32) & 1) {
+		retval = nds32_set_mapped_reg(nds32, HSPR0, 0);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	for (int i = 0; i < num_mem_params; i++) {
+		if (mem_params[i].direction == PARAM_IN)
+			continue;
+		retval = target_write_buffer(target, mem_params[i].address,
+				mem_params[i].size, mem_params[i].value);
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	for (int i = 0; i < num_reg_params; i++) {
+		if (reg_params[i].direction == PARAM_IN)
+			continue;
+		struct reg *reg = nds32_algorithm_reg(nds32, &reg_params[i]);
+		if (!reg)
+			return ERROR_COMMAND_SYNTAX_ERROR;
+		retval = nds32_set_mapped_reg_deferred(nds32, reg - nds32->core_cache->reg_list,
+				buf_get_u32(reg_params[i].value, 0, 32));
+		if (retval != ERROR_OK)
+			return retval;
+	}
+
+	/* run with interrupts disabled */
+	uint32_t psw;
+	retval = nds32_get_mapped_reg(nds32, IR0, &psw);
+	if (retval == ERROR_OK)
+		retval = nds32_set_mapped_reg_deferred(nds32, IR0, psw & ~1u);
+	if (retval == ERROR_OK)
+		retval = nds32_sync_working_areas(target);
+	if (retval != ERROR_OK)
+		return retval;
+
+	retval = nds32_resume(target, false, entry_point, false, true);
+	if (retval != ERROR_OK)
+		return retval;
+
+	retval = target_wait_state(target, TARGET_HALTED, timeout_ms);
+	if (retval != ERROR_OK) {
+		LOG_TARGET_ERROR(target, "algorithm at " TARGET_ADDR_FMT " timed out", entry_point);
+		if (target_halt(target) != ERROR_OK ||
+				target_wait_state(target, TARGET_HALTED, 500) != ERROR_OK)
+			return ERROR_TARGET_TIMEOUT;
+		retval = ERROR_TARGET_TIMEOUT;
+	}
+
+	if (retval == ERROR_OK && exit_point) {
+		uint32_t pc;
+		retval = nds32_get_mapped_reg(nds32, PC, &pc);
+		if (retval == ERROR_OK && pc != exit_point) {
+			LOG_TARGET_ERROR(target, "algorithm stopped at 0x%08" PRIx32
+					" instead of " TARGET_ADDR_FMT, pc, exit_point);
+			retval = ERROR_TARGET_ALGO_EXIT;
+		}
+	}
+
+	if (retval == ERROR_OK)
+		retval = nds32_sync_working_areas(target);
+
+	for (int i = 0; retval == ERROR_OK && i < num_mem_params; i++) {
+		if (mem_params[i].direction == PARAM_OUT)
+			continue;
+		retval = target_read_buffer(target, mem_params[i].address,
+				mem_params[i].size, mem_params[i].value);
+	}
+
+	for (int i = 0; retval == ERROR_OK && i < num_reg_params; i++) {
+		if (reg_params[i].direction == PARAM_OUT)
+			continue;
+		struct reg *reg = nds32_algorithm_reg(nds32, &reg_params[i]);
+		uint32_t value;
+		if (!reg) {
+			retval = ERROR_COMMAND_SYNTAX_ERROR;
+			break;
+		}
+		retval = nds32_get_mapped_reg(nds32, reg - nds32->core_cache->reg_list, &value);
+		if (retval == ERROR_OK)
+			buf_set_u32(reg_params[i].value, 0, 32, value);
+	}
+
+	/* Restore the program context even after a failure */
+	int restore = nds32_prefetch_reg_list(nds32, context, count);
+	for (unsigned int i = 0; restore == ERROR_OK && i < count; i++)
+		restore = nds32_set_mapped_reg_deferred(nds32,
+				context[i] - nds32->core_cache->reg_list, saved[i]);
+	if (restore == ERROR_OK) {
+		nds32_update_psw(nds32);
+		nds32_update_cache_info(nds32);
+	}
+
+	return retval != ERROR_OK ? retval : restore;
+}
+
+int nds32_checksum_memory(struct target *target,
+		target_addr_t address, uint32_t count, uint32_t *checksum)
+{
+	static const uint8_t crc_code[] = {
+#include "../../contrib/loaders/checksum/nds32_crc.inc"
+	};
+	/* the algorithm builds a 1 KiB lookup table on its stack */
+	const uint32_t stack_size = 1536;
+	struct working_area *algorithm;
+	struct reg_param reg_params[3];
+	int retval;
+
+	if (count < 64)
+		return ERROR_FAIL;	/* reading the memory is faster */
+
+	retval = target_alloc_working_area(target, sizeof(crc_code) + stack_size, &algorithm);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (algorithm->address < address + count &&
+			address < algorithm->address + algorithm->size) {
+		target_free_working_area(target, algorithm);
+		return ERROR_FAIL;
+	}
+
+	retval = target_write_buffer(target, algorithm->address, sizeof(crc_code), crc_code);
+	if (retval == ERROR_OK) {
+		init_reg_param(&reg_params[0], "r0", 32, PARAM_IN_OUT);
+		init_reg_param(&reg_params[1], "r1", 32, PARAM_OUT);
+		init_reg_param(&reg_params[2], "sp", 32, PARAM_OUT);
+		buf_set_u32(reg_params[0].value, 0, 32, address);
+		buf_set_u32(reg_params[1].value, 0, 32, count);
+		buf_set_u32(reg_params[2].value, 0, 32,
+				(algorithm->address + algorithm->size) & ~7u);
+
+		/* about 30 cycles per byte at a possibly slow reset clock */
+		unsigned int timeout = 5000 + count / 200;
+		retval = target_run_algorithm(target, 0, NULL, 3, reg_params,
+				algorithm->address, 0, timeout, NULL);
+		if (retval == ERROR_OK)
+			*checksum = buf_get_u32(reg_params[0].value, 0, 32);
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(reg_params); i++)
+			destroy_reg_param(&reg_params[i]);
+	}
+
+	target_free_working_area(target, algorithm);
+	return retval;
+}
+
 static int nds32_soft_reset_halt(struct target *target)
 {
 	/* TODO: test it */
@@ -2372,6 +2655,32 @@ int nds32_assert_reset(struct target *target)
 		LOG_WARNING("Reset is not asserted because the target is not examined.");
 		LOG_WARNING("Use a reset button or power cycle the target.");
 		return ERROR_TARGET_NOT_EXAMINED;
+	}
+
+	if (target_has_event_action(target, TARGET_EVENT_RESET_ASSERT)) {
+		/* Allow scripts to implement a chip specific system reset. For reset
+		 * halt, a pending debug request makes the core stop at the reset
+		 * vector; otherwise deassert_reset halts it as early as possible. */
+		int retval = ERROR_OK;
+		if (target->reset_halt && target->state != TARGET_HALTED) {
+			retval = target_halt(target);
+			if (retval == ERROR_OK)
+				retval = target_wait_state(target, TARGET_HALTED, 1000);
+		}
+		if (retval == ERROR_OK)
+			retval = aice_prepare_reset(aice, target->reset_halt);
+		if (retval == ERROR_NOT_IMPLEMENTED)
+			retval = ERROR_OK;
+		if (retval != ERROR_OK)
+			return retval;
+
+		target_handle_event(target, TARGET_EVENT_RESET_ASSERT);
+
+		nds32_login(nds32);
+		register_cache_invalidate(nds32->core_cache);
+		target->state = TARGET_RESET;
+
+		return ERROR_OK;
 	}
 
 	if (target->reset_halt) {

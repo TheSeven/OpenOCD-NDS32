@@ -212,6 +212,10 @@ void nds32_reg_init(void)
 
 	nds32_reg_set(SECUR0, "secur0", "", SRIDX(6, 0, 0), NDS32_REG_TYPE_SECURE, 32);
 
+	nds32_reg_set(HSPR0, "hspr0", "HSP_CTL", SRIDX(4, 6, 0), NDS32_REG_TYPE_HSPR, 32);
+	nds32_reg_set(HSPR1, "hspr1", "SP_BOUND", SRIDX(4, 6, 1), NDS32_REG_TYPE_HSPR, 32);
+	nds32_reg_set(HSPR2, "hspr2", "SP_BOUND_PRIV", SRIDX(4, 6, 2), NDS32_REG_TYPE_HSPR, 32);
+
 	nds32_reg_set(D0L24, "D0L24", "D0L24", 0x10, NDS32_REG_TYPE_AUMR, 32);
 	nds32_reg_set(D1L24, "D1L24", "D1L24", 0x11, NDS32_REG_TYPE_AUMR, 32);
 	nds32_reg_set(I0, "I0", "I0", 0x0, NDS32_REG_TYPE_AUMR, 32);

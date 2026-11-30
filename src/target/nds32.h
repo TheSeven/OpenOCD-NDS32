@@ -218,6 +218,7 @@ struct nds32_misc_config {
 	bool mcu;
 	bool ex9;
 	int shadow;
+	bool hsp;
 };
 
 /**
@@ -415,6 +416,13 @@ extern int nds32_poll(struct target *target);
 extern int nds32_resume(struct target *target, bool current,
 		target_addr_t address, bool handle_breakpoints, bool debug_execution);
 extern int nds32_assert_reset(struct target *target);
+extern int nds32_run_algorithm(struct target *target,
+		int num_mem_params, struct mem_param *mem_params,
+		int num_reg_params, struct reg_param *reg_params,
+		target_addr_t entry_point, target_addr_t exit_point,
+		unsigned int timeout_ms, void *arch_info);
+extern int nds32_checksum_memory(struct target *target,
+		target_addr_t address, uint32_t count, uint32_t *checksum);
 extern int nds32_init(struct nds32 *nds32);
 extern int nds32_get_gdb_fileio_info(struct target *target, struct gdb_fileio_info *fileio_info);
 extern int nds32_gdb_fileio_write_memory(struct nds32 *nds32, uint32_t address,
