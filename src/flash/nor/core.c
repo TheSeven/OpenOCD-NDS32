@@ -674,8 +674,8 @@ static int flash_iterate_address_range(struct target *target,
 			LOG_DEBUG("iterating over more than one flash bank.");
 			cur_length = c->base + c->size - addr;
 		}
-		if (skip_banks_without_erase && !c->driver->erase) {
-			LOG_DEBUG("bank %s does not support erase, skipped",
+		if (skip_banks_without_erase && (!c->driver->erase || c->erase_on_write)) {
+			LOG_DEBUG("bank %s erases on write or does not support erase, skipped",
 					  c->name);
 		} else {
 			retval = flash_iterate_address_range_inner(target,

@@ -108,6 +108,12 @@ struct flash_bank {
      * Can be size in bytes or FLASH_WRITE_CONTINUOUS */
 	uint32_t minimal_write_gap;
 
+	/** The driver's write() erases sectors as needed and leaves sectors that
+	 * already hold the requested data untouched. Erases implied by writes
+	 * (GDB flash erase requests, "write_image erase") are skipped for such
+	 * banks; explicit erase commands still use the driver's erase(). */
+	bool erase_on_write;
+
 	/**
 	 * The number of sectors on this chip.  This value will
 	 * be set initially to 0, and the flash driver must set this to
